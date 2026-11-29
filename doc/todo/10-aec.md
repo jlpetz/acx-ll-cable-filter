@@ -362,6 +362,24 @@ that writes exact zeros once the tails have finished (TODO 17).
   against the stage's own count of its runs), nf-engine's `a_latency_tests_passthrough_leaves_the_mic_undithered` (the real
   chain, AEC3 and RNNoise: exact zeros out once the delay lines have flushed).
 
+**Live digital silence, 2026-11-29.** On the dev box, a speech-like syllable and a 64-sample marker played into LLCable-B In,
+followed by one second of float zeros, a distinct 64-sample return marker and more speech. The app opened LLCable-B Out
+exclusively and fed A's direct ring. An independent stereo client recorded LLCable-A Out. A 431 Hz tone played into A In as
+the far-end reference. The probe exercised the app engine in bypass and then with AEC3 and RNNoise under the latency test's
+normal delay-preserving passthrough guard.
+
+| Path | Chain delay | Exact float-zero frames at the chain output | Consecutive exact float-zero stereo frames at the recording client |
+| --- | ---: | ---: | ---: |
+| All stages off | 0 frames | 48,000 | 48,011 |
+| AEC3 + RNNoise in measurement passthrough | 910 frames | 48,000 | 48,006 |
+
+Both raw input markers and both chain output markers matched all 64 samples. The output clock controller made individual
+clock corrections between capture and delivery. Using its logged insertions and removals, the test reconstructed the stereo
+recording from the original waveform and compared every float word across the gap and both edges. Both channels matched.
+The gate was off. This covers bypass and measurement passthrough. Active-model tails and an explicit studio mute remain
+under TODO 17. Reproduce on idle virtual cables A and B with
+`cargo test -p nf-engine --features live-probe --lib bypass_and_latency_passthrough_preserve_digital_silence_on_cables -- --ignored --nocapture`.
+
 The mic and reference blocks get a ~1e-9 dither (`pipeline.rs:40`, `DITHER`): it keeps AEC3's and RNNoise's filters (and our
 gate and floor) out of denormal range on exact digital silence, without FTZ/DAZ. sonora 0.3.0 also sets FTZ/DAZ inside each of
 its calls. The mic dither travels through the chain to the cable, so digital silence comes out about -180 dBFS, not zero, once

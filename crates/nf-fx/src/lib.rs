@@ -68,6 +68,10 @@ struct Instance {
 #[derive(Clone)]
 pub struct FxControl(Arc<Instance>);
 impl FxControl {
+    /// The installed instance's descriptors, including defaults for parameters omitted from a saved preset.
+    pub fn info(&self) -> &EffectInfo {
+        &self.0.info
+    }
     pub fn set_parameter(&self, id: u32, value: f64) -> bool {
         let Some((index, p)) = self.0.info.params.iter().enumerate().find(|(_, p)| p.id == id) else { return false };
         if !value.is_finite() {

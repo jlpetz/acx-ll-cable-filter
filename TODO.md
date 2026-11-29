@@ -121,7 +121,8 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - CLAP-shaped (#17, the owner's call): the mic on the main input, the speaker reference on a second input port, one output.
 - Order: AEC → noise model → gate. Opt-in "using speakers" mode. Stop the cable being picked as the reference. Show AEC3 delay and ERLE. Warn when NS is on without AEC on speakers.
 - Later: an optional Windows Voice Clarity path; a neural AEC (LocalVQE, 16 kHz, GGML) as a v2 experiment.
-**Next**: the echo-path guard (ours, 2026-11-03/04: the mic waits whole loopback periods only for an echo that comes before its reference, on staged trials; live a 5 ms echo's far-only turns 22 to 59 dB at a 20 ms wait, 10 ms at a 10 ms wait) on real speakers in phase 2; a smaller loopback period dropped (#13's detail); recorded pairs in #2; the dither decision (the owner, 2026-11-22, from `doc/dev/dither-matrix-2026-11-21.md`) is built: sonora's guard off (9f6e938), the mic dithered only while a stage processes the block (`Chain::runs_a_stage`: the switch-off block included, measurement passthrough not, 2026-11-23; tests in nf-core and the pipeline); next a live check that bypass and a latency test's passthrough pass digital silence as exact zeros on the cables. Exact mute needs an explicit output guarantee, TODO 17's end stage (the owner's, later; as a guarantee triggered by the mic's silence, ours, the owner's to confirm): with the far end playing, AEC3 turns a digitally silent mic into -75 to -89 dBFS, never 24-bit zero (detail, "Since").
+- The owner's dither setting is live. On the dev VM, bypass and latency-measurement passthrough each emitted 48,000 consecutive frames of exact silence and preserved the returning stereo marker at the recorder. Active AEC3 can leave a -75 to -89 dBFS residual with the far end playing. A separate exact-mute stage is planned under TODO 17. Its trigger still needs the owner's decision.
+**Next**: test the echo-path guard on real speakers in phase 2 and collect the recorded pairs in TODO 2. On the staged 5 ms echo it improved far-only attenuation from 22 to 59 dB with a 20 ms wait. See the detail for the guard and dither evidence.
 **Detail**: `doc/todo/10-aec.md`
 
 ---
@@ -193,8 +194,8 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - The published spec = a CLAP host profile (48 kHz, 480-frame blocks, port layout per role, supported and our own extensions) + the model-pack format (#3). VST3 hosting later; no VST2.
 - EQ, voice changers and automatic gain control are in scope (owner, 2026-11-20). Evaluate Sonora AGC2 as an optional app effect that can run with AEC and denoising off.
 - Exact mute (not built; detail, "Exact mute"): an end stage writing exact zeros, the owner's (agreed 2026-11-22, for later; TODO 10); as an explicit output guarantee, triggered once the mic as captured has been exact zeros for longer than the chain's latency plus a tail, ours (2026-11-23, the owner's to confirm). The filters don't get there alone: with the far end playing, AEC3 puts out -75 to -89 dBFS from a silent mic, and no gate after AEC3 brings that to 24-bit zero.
-- The legacy app hosts one external CLAP. V2 can stack isolated mono CLAP stages in a rack with independent parameters. The example gain passed through one and two actual workers; aligned dry fallback covers missed deadlines.
-**Next**: test more third-party effects and review CLAP headers before exporting built-in stages.
+- The legacy app hosts one external CLAP. V2 stacks isolated mono voice effects. DISTRHO 3BandEQ passed live parameter edits, preset recall after reopening and worker-exit fallback on the installed cables. Applying a parameter change now preserves the running worker and the rest of its rack.
+**Next**: review the CLAP headers before exporting built-in stages. See the detail for the host profile and the separate exact-mute proposal.
 **Detail**: `doc/todo/17-post-effects.md`
 
 ---
@@ -215,10 +216,10 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 **Priority**: High | **Status**: all installed cables are discoverable. A and B run independently with two outputs each. Both GUIs can select a direct target and v2 can feed several. Setup: `driver/README.md`.
 - Owner's criteria: latency and quality at least VB-CABLE's; controllable from inside the app; open source others can reuse.
 - Microsoft documents attestation for testing and HLK/WHCP for retail Windows Update. Confirm the production signing path before public release (TODO 23). The dev VM uses test signing.
-- Base (study 2026-10-28): Microsoft's ACX AudioCodec sample (MS-PL), cut down, borrowing microsoft/low-latency-audio's (MIT) packet-size code and shared-buffer handling; SimpleAudioSample is the fallback. Drafts of a request to Microsoft are in the detail file, for the owner to post.
-- Dev box toolchain (owner, 2026-10-28): Visual Studio 2026 (C++, Spectre libraries, WDK extension), WDK and SDK 10.0.28000 (ACX 1.1, KMDF 1.35). VB-CABLE 3.3.1.7 loads on Server 2025.
+- Based on Microsoft's ACX AudioCodec sample and low-latency-audio. The driver-base notes cover the source licenses and toolchain. The owner has the Microsoft report draft in TODO 22.
 - The VM spike passed checks 1–7, including bit-exact ring capture, concurrent recorders, counted handoff skips, hour soaks at 128 and 96 frames, and Verifier after the removal fix (1a0353d). Exclusive float32 and 24-in-32 loopback now pass bit-exactly on both outputs, including mismatch retries and the app's PCM fallback. Shared device-format changes and physical Windows 11 remain open.
 - Latency (2026-11-23): speakers to mic by the device stamps 1.91 ms, Call Microphone 1.62, VB-CABLE 50-62; the ring to the recorder in the spike file's table.
+- Windows shared Communications capture passed on both outputs at 48 kHz mono PCM16, including stereo downmix. Median ring-to-recorder delivery with one packet of fill was 9.65 ms on Out and 4.59 ms on Out-5ms. A RAW helper started first made Out slower in this test.
 - Under Verifier, A recorded bit-exactly through B's disable/enable and removal/re-add. All three IDs survived disable and changed on uninstall. Both replacement microphones opened by CableId and role (6a9cc7e, ed38955).
 - Windows Sound on the dev box shows `LLCable-<label> In`, `Out` and `Out-5ms` with directional icons. An in-place package update also changed the Windows endpoint IDs. The per-cable design records the upgrade and audio checks.
 - Fixed the 415-frame Media Player startup loss on the dev VM. The installed driver passed 100 restarts and 16 full plays. Release checks require zero unexplained loss, including clip edges (spike notes).
@@ -262,5 +263,6 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - The owner chose mono and stereo for the first routing implementation. Preserve left and right on stereo routes. Surround is a later feature.
 - The cables use the same QPC time base. A split can write each ring in one pass. Each reader keeps its own packet timing and headroom. External clocks need drift control and heavy stages get a worker with a deadline.
 - Driver groundwork: a stereo ring per cable (TODO 19, step 1), a render tap per cable (to design), mixing in user mode.
-**Next**: validate sustained multi-device clock behavior on hardware, evaluate latency alignment for mixes, and design the driver render tap. The current speaker-reference source uses WASAPI loopback.
+- On the VM, default-period playback into A reached B through the Windows playback monitor in 34–36 ms median. A 128-frame player disappeared from that monitor. With no direct feed into A, using A Out as the mixer source delivered all 864,000 frames to B bit-exactly in 16–19 ms median.
+**Next**: design the per-cable render tap against both player periods with an independent app feed active. Validate sustained multi-device clock behavior on hardware and evaluate latency alignment for mixes.
 **Detail**: `doc/todo/24-routing-graph.md`

@@ -20,7 +20,8 @@ including during bypass. Shared mics whose delivery is unknown start at two bloc
 needed up to four blocks. The depth stays fixed for the run. For offline reproduction or a known input, `effect.worker_blocks`
 can specify 1–4 blocks explicitly. An ordinary offline WAV render defaults to one block.
 When the processed block misses its deadline, the app plays the dry audio from the same instant. Removing the effect
-removes the host delay. Built-in stage export and hosting multiple external effects remain open.
+removes the host delay. The legacy app hosts one external effect. The v2 mixer's ordered racks can host multiple
+instances. Exporting our built-in stages remains open.
 
 ### Processing controls and reusable chains
 
@@ -30,15 +31,34 @@ before echo cancellation, before noise reduction, after noise reduction or after
 upstream model that supplies a time-aligned speech probability.
 
 A named processing preset captures these choices and the selected external plugin's identity, bypass and parameter values. It can
-be loaded onto another route while keeping that route's devices, access mode and meters. The owner's requested general stage
-list still needs multiple effect instances and arbitrary ordering. For that editor, we propose a bypass control per row, an
-implementation picker where there is a choice, and a labelled Settings control on rows that expose parameters. An ordered preset
-will need an instance ID for each stage so two instances of the same EQ can save different settings.
+be loaded onto another route while keeping that route's devices, access mode and meters. In v2 each source, send and
+destination can have its own ordered rack. Instances of the same EQ have separate parameter settings.
 
 On the dev VM, an independently built [Clack Gain](https://github.com/prokopyl/clack/tree/27ca283/plugin/examples/gain)
 at quarter gain produced the expected 48,517 samples in an aligned offline WAV. With the same effect feeding cable A
 directly, the recorder measured −12.04 dB against the source over seven seconds. All 616,320 delay-aligned samples
 in the live chain recording matched quarter gain exactly. The recorder reported a capture gap during that run.
+
+### Live mixer edits with a published EQ, 2026-11-29
+
+The v2 acceptance test loaded the Windows x64 `3BandEQ.clap` from the upstream release into the restricted worker.
+The binary exposes six parameters and reports the name `3 Band EQ` and the CLAP ID `studio.kx.distrho.MVerb`, as in
+its published descriptor. Our preset identifies an effect by both its file and plugin ID. The test uses the upstream
+binary on demand. [DISTRHO v1.7](https://github.com/DISTRHO/DPF-Plugins/releases/tag/v1.7),
+[EQ descriptor](https://github.com/DISTRHO/DPF-Plugins/blob/v1.7/plugins/3BandEQ/DistrhoPluginInfo.h).
+
+The real mixer component, running under Reactor's test runtime with a temporary settings folder, sent LLCable-A Out
+to B through the EQ. An independent recorder measured a continuous 1 kHz tone at B. Applying a change to **Master**
+from 0 to −12 dB kept the same worker process alive. The recorded level changed from 0.000 to −12.041 dB.
+The test saved that preset, wrote −3 dB into the active patch, reopened the component and loaded the named preset.
+The second take started at −12.041 dB. Terminating that test's worker during playback returned the output to
+0.000 dB. Across 1,400 two-millisecond windows per transition the lowest recorded gain was −12.041 dB.
+Both takes reported zero capture gaps and playback underruns. This exercises the mixer's mono voice CLAP path.
+
+To repeat, set `LLCABLE_TEST_DPF_EQ` to the path of the upstream `3BandEQ.clap`. Build the `nf-fx-host` executable
+and put it beside the mixer **test executable** (Cargo prints its path with `cargo test -p llcable-mixer --no-run`).
+With A and B idle, run
+`cargo test -p llcable-mixer independent_eq_survives_a_live_edit_and_preset_reload -- --ignored --nocapture`.
 
 ## Every stage CLAP-shaped (proposed 2026-10-26; the owner's OK, 2026-11-02)
 - **Two inputs is not a problem for the AEC.** CLAP's audio-ports extension allows one main input

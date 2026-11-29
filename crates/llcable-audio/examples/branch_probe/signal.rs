@@ -1,8 +1,9 @@
 //! Distinct stereo codes representable in 16-bit PCM. Each code embeds its frame index and four check bits.
 //! Capture, the router input witness and playback all timestamp the same markers against one monotonic clock.
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::Instant;
 
 use llcable_routing::{Effect, Input, PacketEffect};
@@ -40,13 +41,17 @@ pub fn marker_count(first: usize, last: usize) -> usize {
 pub struct Marks {
     start: Instant,
     submitted: Arc<[AtomicU64]>,
-    routed: Arc<[AtomicU64]>,
+    routed: Arc<[(AtomicU64, AtomicU32)]>,
 }
 
 impl Marks {
     pub fn new() -> Self {
-        let stamps = || (0..=(MAX_SECONDS * RATE / STRIDE)).map(|_| AtomicU64::new(0)).collect();
-        Self { start: Instant::now(), submitted: stamps(), routed: stamps() }
+        let marks = 0..=(MAX_SECONDS * RATE / STRIDE);
+        Self {
+            start: Instant::now(),
+            submitted: marks.clone().map(|_| AtomicU64::new(0)).collect(),
+            routed: marks.map(|_| (AtomicU64::new(0), AtomicU32::new(0))).collect(),
+        }
     }
 
     pub fn now(&self) -> u64 {
@@ -72,9 +77,21 @@ impl Marks {
         }
         let i = code / STRIDE;
         let submitted = self.submitted.get(i)?.load(Relaxed);
-        let routed = self.routed[i].load(Relaxed);
+        let routed = self.routed[i].0.load(Relaxed);
         (submitted > 0 && routed >= submitted && arrival >= routed)
             .then(|| ((arrival - submitted) as f64 / 1e6, (arrival - routed) as f64 / 1e6))
+    }
+
+    /// Actual router input packet sizes seen at the coded markers. WASAPI's advertised period may differ.
+    pub fn packet_sizes(&self) -> BTreeMap<u32, usize> {
+        let mut counts = BTreeMap::new();
+        for (_, size) in &*self.routed {
+            let size = size.load(Relaxed);
+            if size != 0 {
+                *counts.entry(size).or_default() += 1;
+            }
+        }
+        counts
     }
 }
 
@@ -90,9 +107,10 @@ impl PacketEffect for Marks {
             for sample in samples.iter().skip(offset + skip).step_by(STRIDE) {
                 if let Some(n) = decode(*sample)
                     && n.is_multiple_of(STRIDE)
-                    && let Some(stamp) = self.routed.get(n / STRIDE)
+                    && let Some((stamp, size)) = self.routed.get(n / STRIDE)
                 {
                     stamp.store(self.now(), Relaxed);
+                    size.store(samples.len() as u32, Relaxed);
                 }
             }
         }

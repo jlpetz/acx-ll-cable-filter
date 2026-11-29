@@ -27,7 +27,7 @@ pub use eq::{EqSettings, equalizer};
 #[cfg(feature = "clap")]
 mod clap;
 #[cfg(feature = "clap")]
-pub use clap::{EffectInfo, Parameter, clap_voice, inspect_clap};
+pub use clap::{EffectInfo, FxControl, Parameter, clap_voice, clap_voice_controlled, inspect_clap};
 
 trait VoiceModel: Send {
     fn prepare_thread(&mut self) {}

@@ -4,6 +4,8 @@
 //! `acx-ll-cable.exe` after the duration and temporarily disables and re-enables the designated B cable's devnode.
 //! `destinations` starts with A alone, adds B ahead of A in the output list, then removes B while recording both cables.
 //! Append a separate virtual playback endpoint ID and its paired recording ID to include WASAPI destination churn.
+//! `monitor A B <seconds> default|min` plays to A In, captures its WASAPI monitor in the mixer and records B Out.
+//! `cable-out` runs the same measurement with standalone A's recording endpoint as the mixer's source.
 //! All times are host packet receipts. The input witness is a separate monitoring bus. A and B each subscribe directly to the source.
 #[path = "branch_probe/continuity.rs"]
 mod continuity;
@@ -17,6 +19,7 @@ mod switch;
 use llcable_audio::{RouteConfig, Session};
 use llcable_routing::{Bus, Effect, Send, Tap};
 use llcable_sdk::{CableId, EndpointKind};
+use llcable_wasapi::Playback;
 use signal::{MAX_SECONDS, Marks, RATE, decode, marker_count};
 use streams::{Recording, play, record};
 
@@ -105,6 +108,8 @@ fn check_dry(name: &str, rec: &Recording, gain: f32, sent: usize, whole_clip: bo
         "{name} gain {gain}: {exact} exact stereo frames, first {first:?}, last {last:?}, {invalid} invalid and {silence} silent inside clip, {gaps} skipped, {repeats} repeated, other frames before/after {leading_other}/{trailing_other}, period {}.",
         rec.period
     );
+    let mut ingress: Vec<_> = total.iter().zip(&route).map(|(end_to_end, from_router)| end_to_end - from_router).collect();
+    times(&format!("{name} source submission to router input"), &mut ingress);
     times(&format!("{name} source submission to receipt"), &mut total);
     times(&format!("{name} router input to receipt"), &mut route);
     let enough = if whole_clip { exact == sent && first == Some(0) && last == sent.checked_sub(1) } else { exact >= RATE / 2 };
@@ -125,19 +130,115 @@ fn check_rnnoise(rec: &Recording, expected_frames: usize) -> Result<(), String> 
     Ok(())
 }
 
+fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, monitor: bool) -> Result<(), String> {
+    let open = match period {
+        "default" => Playback::open_default_period,
+        "min" => Playback::open,
+        _ => return Err("Choose default or min for the source playback period.".into()),
+    };
+    let cables = llcable_sdk::cables().map_err(|e| e.to_string())?;
+    let find = |label: &str, role| {
+        let cable = cables.iter().find(|c| c.label.eq_ignore_ascii_case(label)).ok_or_else(|| format!("Unknown cable {label}."))?;
+        let port = cable.ports.iter().find(|p| p.active && p.role == role).ok_or_else(|| format!("{label} has no active {role:?}."))?;
+        Ok::<_, String>((cable.id, port.id.clone()))
+    };
+    let (input, player) = find(source, EndpointKind::Speakers)?;
+    let (output, reader) = find(destination, EndpointKind::Microphone)?;
+    if input == output || llcable_sdk::diagnostics(input).map_err(|e| e.to_string())?.attached {
+        return Err("Use two different cables with no feed attached to the playback source.".into());
+    }
+    let (selector, source_description) = if monitor {
+        (format!("loopback:acx-ll-cable:{input}/speakers"), "In playback monitor")
+    } else {
+        (format!("acx-ll-cable:{input}/microphone"), "Out")
+    };
+    let marks = Marks::new();
+    let config = RouteConfig {
+        inputs: vec![selector],
+        buses: vec![Bus { sends: vec![Send::unity(Tap::Input(0))], effects: vec![marks.witness()] }],
+        cables: vec![output],
+        output_buses: vec![0],
+        playback: vec![],
+    };
+    // Start the source before the monitor's silent keepalive, so the driver's playback-to-recording loopback carries it.
+    // The player's one second of initial silence gives the mixer and its verification readers time to join.
+    // In monitor mode A Out can independently witness the submitted samples, even if the Windows monitor misses them.
+    // When the mixer itself opens A Out exclusively, it already owns this endpoint.
+    let upstream = if monitor {
+        let (_, input_mic) = find(source, EndpointKind::Microphone)?;
+        Some(record(input_mic, marks.clone(), seconds)?)
+    } else {
+        None
+    };
+    let player = streams::play_with(player, marks.clone(), seconds, open)?;
+    let session = Session::start(config)?;
+    let rec = record(reader, marks.clone(), seconds)?;
+    let sent = player.finish(false)?;
+    let status = session.snapshot();
+    let rec = rec.finish(true)?;
+    if let Some(upstream) = upstream {
+        let witness = upstream.finish(true)?;
+        let signal_start = witness.frames.iter().position(|&f| f != [0.; 2]).unwrap_or(witness.frames.len());
+        let signal_end = witness.frames.iter().rposition(|&f| f != [0.; 2]).map_or(signal_start, |i| i + 1);
+        let source_signal = &witness.frames[signal_start..signal_end];
+        let source_exact = source_signal.len() == sent.frames && source_signal.iter().enumerate().all(|(i, &f)| decode(f) == Some(i));
+        println!("Independent LLCable-{source} Out witness received the complete {}-frame stereo sequence: {source_exact}.", sent.frames);
+        if !source_exact {
+            return Err("Source playback failed the independent stereo witness.".into());
+        }
+    }
+    let src = status.inputs[0];
+    let dst = status.outputs[0];
+    println!(
+        "LLCable-{source} {source_description} -> direct LLCable-{destination} Out: {} sent, source playback period {} / target fill {}, \
+         reported input period {}, recorder period {}, input position gaps {}, ring drops {}, ring underruns {}, startup silence {} frames.",
+        sent.frames,
+        sent.period,
+        sent.fill,
+        src.period_frames,
+        rec.period,
+        src.dropped_frames,
+        dst.dropped_frames,
+        dst.underrun_frames,
+        dst.startup_silent_frames
+    );
+    println!("Observed source packet frames at markers (frames: count): {:?}", marks.packet_sizes());
+    println!("Router processed {} source frames, {} output frames.", src.frames, dst.frames);
+    if !status.running || status.outputs_offline[0] || src.dropped_frames != 0 || dst.dropped_frames != 0 || dst.underrun_frames != 0 {
+        return Err(status.error.unwrap_or("The cable route stopped, lost frames, or reported a steady-state underrun.".into()));
+    }
+    // This probe plays exactly one coded clip surrounded by silence. A second voice, or a corrupted sample outside
+    // the clip, must fail this check even if every expected marker was also received.
+    if rec.frames.iter().any(|&f| f != [0.; 2] && decode(f).is_none_or(|n| n >= sent.frames)) {
+        return Err("The destination received unexpected audio outside the submitted stereo codes.".into());
+    }
+    check_dry(source_description, &rec, 1., sent.frames, true, &marks)
+}
+
+fn duration(text: &str) -> Result<usize, String> {
+    let seconds = text.parse().map_err(|_| "Invalid duration.")?;
+    if !(2..=MAX_SECONDS).contains(&seconds) {
+        return Err(format!("Use 2 to {MAX_SECONDS} seconds."));
+    }
+    Ok(seconds)
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, source, destination, seconds, period] = args.as_slice()
+        && matches!(mode.as_str(), "monitor" | "cable-out")
+    {
+        return cable_route(source, destination, duration(seconds)?, period, mode == "monitor");
+    }
     let [mode, capture, player, a, b, seconds, extra @ ..] = args.as_slice() else {
         return Err(concat!(
-            "Usage: branch_probe dry|rnnoise|switch|continuity|destinations <source capture ID> <source playback ID> <A label> ",
+            "Usage: branch_probe monitor|cable-out <source cable label> <destination cable label> <seconds> default|min\n",
+            "or branch_probe dry|rnnoise|switch|continuity|destinations <source capture ID> <source playback ID> <A label> ",
             "<B label> <seconds> [continuity: setup executable | destinations: external playback ID and paired capture ID]",
         )
         .into());
     };
-    let seconds: usize = seconds.parse().map_err(|_| "Invalid duration.")?;
-    if !(2..=MAX_SECONDS).contains(&seconds) {
-        return Err(format!("Use 2 to {MAX_SECONDS} seconds."));
-    }
+    let seconds = duration(seconds)?;
     let patch = Patch::new(capture, a, b)?;
     if mode == "continuity" {
         let [exe] = extra else { return Err("Continuity needs the path to acx-ll-cable.exe to cycle B's device.".into()) };

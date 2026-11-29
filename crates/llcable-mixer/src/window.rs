@@ -125,7 +125,13 @@ impl<S: Clone> RouteChange<S> {
         start: impl FnOnce(RouteConfig) -> Result<S, String>,
     ) {
         let result = match self.previous.take() {
-            Some(session) if self.hot => reconfigure(&session, plan.config, plan.retained).map(|()| session),
+            Some(session) if self.hot => reconfigure(&session, plan.config, plan.retained).map(|()| {
+                // Only a successfully accepted edit may change parameters in the live worker.
+                for edit in plan.parameters {
+                    edit.apply();
+                }
+                session
+            }),
             previous => {
                 drop(previous);
                 start(plan.config)

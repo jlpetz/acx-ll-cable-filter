@@ -124,9 +124,13 @@ pub struct Sent {
 }
 
 pub fn play(id: String, marks: Marks, seconds: usize) -> Result<Worker<Sent>, String> {
+    play_with(id, marks, seconds, Playback::open)
+}
+
+pub fn play_with(id: String, marks: Marks, seconds: usize, open: fn(&str) -> Result<Playback, String>) -> Result<Worker<Sent>, String> {
     Worker::start(move |stop, ready| {
         let _com = Com::mta().map_err(|e| format!("COM: {e:#x}"))?;
-        let mut device = Playback::open(&id)?;
+        let mut device = open(&id)?;
         let period = device.period();
         let fill = device.capacity().min(2 * period);
         let mut buffer = vec![[0.; 2]; device.capacity()];

@@ -10,6 +10,7 @@ use llcable_audio::RouteConfig;
 use llcable_control::routing::{Bus, Ducking, Effect, Send as AudioSend, StageMeter, Tap};
 use llcable_control::voice::{DeviceInfo, Flow};
 use llcable_control::{CableId, CableInfo};
+use llcable_effects::{EffectInfo, FxControl};
 use nf_gui::mixer_meter::{MeterMode, MeterPalette};
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +95,14 @@ pub struct Plugin {
 }
 
 impl Stage {
+    fn same_processor(&self, other: &Self) -> bool {
+        if self.kind == Kind::Clap && other.kind == Kind::Clap {
+            self.clap.as_ref().zip(other.clap.as_ref()).is_some_and(|(a, b)| a.path == b.path && a.info.id == b.info.id)
+        } else {
+            self == other
+        }
+    }
+
     pub fn title(&self) -> &str {
         self.clap.as_ref().map_or(self.kind.title(), |plugin| &plugin.info.name)
     }
@@ -275,7 +284,7 @@ impl RackEffects {
                     (Some(Tap::Stage(i, a)), Some(Tap::Stage(j, b))) => a == b && same_bus(i, j),
                     _ => old_key == new_key,
                 };
-                old == new && same_key
+                old.same_processor(new) && same_key
             })
     }
 }
@@ -285,6 +294,8 @@ struct ActiveRack {
     bus: usize,
     effects: RackEffects,
     meters: Range<usize>,
+    /// Active CLAP stages by their logical position, including when several processors share a packet adapter.
+    plugins: BTreeMap<usize, FxControl>,
     // Logical stages in the compiled processor, including a previously used tail that was deactivated live.
     width: usize,
 }
@@ -303,6 +314,38 @@ pub struct Plan {
     pub channels: Channels,
     /// Move the compiled effects from the old bus to the new bus. The new bus always supplies its own sends.
     pub retained: Vec<(usize, usize)>,
+    pub parameters: Vec<ParameterEdit>,
+}
+
+pub struct ParameterEdit {
+    control: FxControl,
+    values: Vec<(u32, f64)>,
+}
+
+impl ParameterEdit {
+    pub fn apply(self) {
+        for (id, value) in self.values {
+            // The live instance's immutable descriptors were checked during planning. This store never touches the plugin thread.
+            let set = self.control.set_parameter(id, value);
+            debug_assert!(set);
+        }
+    }
+}
+
+/// Omitted overrides select the installed plug-in's default (including when recalling a sparse preset).
+fn parameter_changes(info: &EffectInfo, before: &Plugin, after: &Plugin) -> Result<Vec<(u32, f64)>, String> {
+    if let Some((id, _)) = after.params.iter().find(|(id, v)| !v.is_finite() || !info.params.iter().any(|p| p.id == **id)) {
+        return Err(format!("Invalid parameter {id} for {}", info.name));
+    }
+    Ok(info
+        .params
+        .iter()
+        .filter_map(|p| {
+            let old = before.params.get(&p.id).copied().unwrap_or(p.default);
+            let new = after.params.get(&p.id).copied().unwrap_or(p.default);
+            (old != new).then_some((p.id, new))
+        })
+        .collect())
 }
 
 fn input_tap(inputs: &mut Vec<String>, published: &BTreeMap<CableId, usize>, id: &str, inventory: &Inventory) -> Result<Tap, String> {
@@ -378,7 +421,7 @@ fn ordered_outputs<'a>(settings: &Settings, inv: &'a Inventory) -> Result<Vec<&'
     Ok(sorted.into_iter().filter_map(|id| inv.outputs.iter().find(|o| o.id == id)).collect())
 }
 
-fn build_effect(stage: &Stage, key: Option<Tap>) -> Result<Effect, String> {
+fn build_effect(stage: &Stage, key: Option<Tap>, i: usize, plugins: &mut BTreeMap<usize, FxControl>) -> Result<Effect, String> {
     match stage.kind {
         Kind::Gain if (-60..=12).contains(&stage.db) => Ok(Effect::Gain(10_f32.powf(f32::from(stage.db) / 20.0))),
         Kind::Equalizer => {
@@ -391,7 +434,9 @@ fn build_effect(stage: &Stage, key: Option<Tap>) -> Result<Effect, String> {
         Kind::Clap => {
             let p = stage.clap.as_ref().ok_or("Choose a CLAP file in the effect rack.")?;
             let params: Vec<_> = p.params.iter().map(|(&id, &v)| (id, v)).collect();
-            llcable_effects::clap_voice(&p.path, Some(&p.info.id), &params)
+            let (effect, control) = llcable_effects::clap_voice_controlled(&p.path, Some(&p.info.id), &params)?;
+            plugins.insert(i, control);
+            Ok(effect)
         }
         Kind::Gate => llcable_effects::gate(f32::from(stage.db)),
         Kind::Duck if (0..=60).contains(&stage.db) => Ok(Effect::Duck {
@@ -430,14 +475,17 @@ impl PlannedBus {
 
     fn compile(
         self, bus: usize, previous: Option<&Channels>, channels: &mut Channels, retained: &mut Vec<(usize, usize)>,
+        parameters: &mut Vec<ParameterEdit>,
     ) -> Result<Bus, String> {
         let start = channels.meters.len();
         let mut effects = Vec::new();
+        let mut plugins = BTreeMap::new();
         let active = self.effects.stages.len();
         let mut width = active;
         if let Some(old) = previous
             && let Some(rack) = old.racks.get(&self.id)
             && rack.effects.reusable_as(&self.effects, retained, matches!(self.id, RackId::Source(..)))
+            && rack.plugins.range(..active).all(|(_, control)| !control.failed())
         {
             retained.push((rack.bus, bus));
             let keep = active.min(rack.effects.stages.len());
@@ -445,8 +493,16 @@ impl PlannedBus {
             let old_meters = &old.meters[rack.meters.clone()];
             for (i, ((stage, key), label)) in self.effects.stages.iter().zip(self.labels).enumerate() {
                 let (effect, meter) = if i >= keep {
-                    build_effect(stage, *key)?.observe()
+                    build_effect(stage, *key, i, &mut plugins)?.observe()
                 } else {
+                    if let Some(control) = rack.plugins.get(&i) {
+                        let before = rack.effects.stages[i].0.clap.as_ref().expect("live CLAP stage");
+                        let values = parameter_changes(control.info(), before, stage.clap.as_ref().expect("matched CLAP stage"))?;
+                        if !values.is_empty() {
+                            parameters.push(ParameterEdit { control: control.clone(), values });
+                        }
+                        plugins.insert(i, control.clone());
+                    }
                     // A growing rack reserves compatible group slots; a reused rack only needs its original sidechain edges.
                     let slot = if growing && stage.kind.uses_voice_adapter() {
                         llcable_effects::retained_voice(*key)
@@ -473,8 +529,8 @@ impl PlannedBus {
                 }
             }
         } else {
-            for ((stage, key), label) in self.effects.stages.iter().zip(self.labels) {
-                let (effect, meter) = build_effect(stage, *key)?.observe();
+            for (i, ((stage, key), label)) in self.effects.stages.iter().zip(self.labels).enumerate() {
+                let (effect, meter) = build_effect(stage, *key, i, &mut plugins)?.observe();
                 effects.push(effect);
                 channels.meters.push((label, meter));
             }
@@ -482,7 +538,7 @@ impl PlannedBus {
                 effects.push(Effect::Gain(0.0));
             }
         }
-        channels.racks.insert(self.id, ActiveRack { bus, effects: self.effects, meters: start..channels.meters.len(), width });
+        channels.racks.insert(self.id, ActiveRack { bus, effects: self.effects, meters: start..channels.meters.len(), plugins, width });
         Ok(Bus { sends: self.sends, effects })
     }
 }
@@ -660,9 +716,13 @@ fn prepare(settings: &Settings, inventory: &Inventory, previous: Option<&Channel
         ..Channels::default()
     };
     let mut retained = Vec::new();
-    let buses =
-        buses.into_iter().enumerate().map(|(i, b)| b.compile(i, previous, &mut channels, &mut retained)).collect::<Result<_, _>>()?;
-    Ok(Plan { config: RouteConfig { inputs, cables, buses, output_buses, playback }, channels, retained })
+    let mut parameters = Vec::new();
+    let buses = buses
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| b.compile(i, previous, &mut channels, &mut retained, &mut parameters))
+        .collect::<Result<_, _>>()?;
+    Ok(Plan { config: RouteConfig { inputs, cables, buses, output_buses, playback }, channels, retained, parameters })
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -711,6 +771,30 @@ mod tests {
     use llcable_control::routing::Router;
 
     use super::*;
+
+    #[test]
+    fn retained_clap_edits_use_installed_defaults_and_keep_the_rack() {
+        let parameter =
+            |id, default| llcable_effects::Parameter { id, name: format!("parameter {id}"), min: -24., max: 24., default, stepped: false };
+        let info = EffectInfo { id: "eq".into(), name: "Test EQ".into(), params: vec![parameter(2, 3.), parameter(7, -4.)] };
+        let before = Plugin { path: PathBuf::from("eq.clap"), info: info.clone(), params: [(2, -12.)].into() };
+        let mut next = before.clone();
+        next.info.params[0].default = 7.; // A saved descriptor can differ from the installed binary.
+        next.params = [(7, -6.)].into();
+        assert_eq!(parameter_changes(&info, &before, &next).unwrap(), [(2, 3.), (7, -6.)]);
+        let rack = |p: &Plugin| RackEffects {
+            stages: vec![(Stage::new(Kind::Aec), Some(Tap::Input(1))), (Stage { clap: Some(p.clone()), ..Stage::new(Kind::Clap) }, None)],
+            muted: false,
+        };
+        assert!(rack(&before).reusable_as(&rack(&next), &[], false));
+        next.info.id = "second effect in the same file".into();
+        assert!(!rack(&before).reusable_as(&rack(&next), &[], false));
+        next = before.clone();
+        next.path = PathBuf::from("other.clap");
+        assert!(!rack(&before).reusable_as(&rack(&next), &[], false));
+        next.params.insert(123, 0.);
+        assert!(parameter_changes(&info, &before, &next).is_err());
+    }
 
     fn inventory() -> Inventory {
         let cables: Vec<_> =

@@ -39,6 +39,8 @@
 //! start.
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+#[path = "nf-vmic-test/communications.rs"]
+mod communications;
 #[path = "nf-vmic-test/formats.rs"]
 mod formats;
 
@@ -218,6 +220,9 @@ nf-vmic-test: the driver's app-fed capture ring (TODO 19, spike check 4). Run it
       On an idle cable, start one exclusive endpoint, try the opposite format on its peer, and retry in the matching
       format with the first stream still running. Run both open orders and both formats. Compare the received stereo
       frames to the known float or PCM words, including the 24-in-32 padding and clipping limits.
+  nf-vmic-test communications [--path PATH] [--mic low-latency|call] [--helper none|before|after]
+      Feed a known stereo signal into the app ring. Record through Windows' shared 48 kHz 16-bit mono Communications
+      conversion, check both channels in the downmix and time publication to receipt. Optionally open a small-period RAW helper.
   nf-vmic-test idle-test [--path PATH] [--mic low-latency|call | --device NAME]
       Start an exclusive recorder twice on a live ring. Check that samples queued before each open are discarded and new
       samples reach the recorder. Requires an idle virtual capture endpoint.
@@ -238,6 +243,7 @@ fn main() -> ExitCode {
         Some("kill-test") => kill_test(rest),
         Some("open") => open(rest),
         Some("formats") => formats::run(rest),
+        Some("communications") => communications::run(rest),
         Some("latency") => latency(rest),
         Some("stamps") => stamps(rest),
         Some("idle-test") => idle_test(rest),
@@ -1006,6 +1012,7 @@ impl Display for Refusal {
 /// A stream initialised, and what it was granted.
 struct Opened {
     client: AudioClient,
+    frame_bytes: usize,
     exclusive: bool,
     raw: bool,
     /// Initialize or InitializeSharedAudioStream: the call that opened it.
@@ -1141,15 +1148,20 @@ fn new_client(device: &wasapi::Device, raw: bool, communications: bool) -> Resul
 }
 
 fn init_client(device: &wasapi::Device, dir: Direction, spec: &StreamSpec, raw: bool) -> Result<Opened, Refusal> {
+    init_format(device, dir, spec, raw, &spec.format.wave(), false)
+}
+
+fn init_format(
+    device: &wasapi::Device, dir: Direction, spec: &StreamSpec, raw: bool, format: &WaveFormat, autoconvert: bool,
+) -> Result<Opened, Refusal> {
     let rate = i64::from(protocol::SAMPLE_RATE);
-    let format = spec.format.wave();
     let communications = spec.mode == Mode::Communications;
     let mut client = new_client(device, raw, communications)?;
     let mut notes = Vec::new();
     let (default_hns, _) = client.get_device_period().map_err(|e| Refusal::at("GetDevicePeriod", e))?;
     let init_call = if spec.exclusive {
         let period_hns = spec.period_frames.map_or(default_hns, |n| calculate_period_100ns(i64::from(n), rate));
-        if let Err(e) = client.initialize_client(&format, &dir, &StreamMode::EventsExclusive { period_hns }) {
+        if let Err(e) = client.initialize_client(format, &dir, &StreamMode::EventsExclusive { period_hns }) {
             if hresult_of(&e) != AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
                 return Err(Refusal::at("Initialize", e));
             }
@@ -1159,18 +1171,18 @@ fn init_client(device: &wasapi::Device, dir: Direction, spec: &StreamSpec, raw: 
             client = new_client(device, raw, communications)?;
             let period_hns = calculate_period_100ns(i64::from(frames), rate);
             client
-                .initialize_client(&format, &dir, &StreamMode::EventsExclusive { period_hns })
+                .initialize_client(format, &dir, &StreamMode::EventsExclusive { period_hns })
                 .map_err(|e| Refusal::at("Initialize", e))?;
         }
         "Initialize"
     } else if let Some(frames) = spec.period_frames {
         client
-            .initialize_shared_audio_stream(&format, TimingMode::Events, frames)
+            .initialize_shared_audio_stream(format, TimingMode::Events, frames)
             .map_err(|e| Refusal::at("InitializeSharedAudioStream", e))?;
         "InitializeSharedAudioStream"
     } else {
-        let mode = StreamMode::EventsShared { autoconvert: false, buffer_duration_hns: SHARED_BUFFER_HNS };
-        client.initialize_client(&format, &dir, &mode).map_err(|e| Refusal::at("Initialize", e))?;
+        let mode = StreamMode::EventsShared { autoconvert, buffer_duration_hns: SHARED_BUFFER_HNS };
+        client.initialize_client(format, &dir, &mode).map_err(|e| Refusal::at("Initialize", e))?;
         "Initialize"
     };
     let buffer_frames = client.get_buffer_size().map_err(|e| Refusal::at("GetBufferSize", e))?;
@@ -1178,6 +1190,7 @@ fn init_client(device: &wasapi::Device, dir: Direction, spec: &StreamSpec, raw: 
     let engine_period = if spec.exclusive { None } else { client.get_current_shared_mode_engine_period().ok().map(|(_, f)| f) };
     Ok(Opened {
         client,
+        frame_bytes: format.get_blockalign() as usize,
         exclusive: spec.exclusive,
         raw,
         init_call,
@@ -2662,8 +2675,8 @@ impl Capture {
             let bytes = if silent {
                 &[][..]
             } else {
-                // SAFETY: the non-silent packet contains `frames` valid frames until ReleaseBuffer. Both formats use FRAME_BYTES.
-                unsafe { std::slice::from_raw_parts(data, frames as usize * protocol::FRAME_BYTES as usize) }
+                // SAFETY: each frame of the non-silent packet has the block alignment passed to Initialize. Valid until ReleaseBuffer.
+                unsafe { std::slice::from_raw_parts(data, frames as usize * self.opened.frame_bytes) }
             };
             on_packet(&Packet { bytes, frames, silent, discontinuity, qpc_hns, host_qpc, position });
             // SAFETY: releases all of the packet just read; `bytes` isn't used past here.

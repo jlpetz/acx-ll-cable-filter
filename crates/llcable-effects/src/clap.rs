@@ -3,7 +3,7 @@ use std::path::Path;
 
 use llcable_routing::{Effect, StageReading};
 use nf_core::Block;
-pub use nf_fx::{EffectInfo, Parameter, inspect as inspect_clap};
+pub use nf_fx::{EffectInfo, FxControl, Parameter, inspect as inspect_clap};
 
 use super::{Voice, VoiceModel};
 
@@ -25,6 +25,11 @@ impl VoiceModel for Plugin {
 
 /// Construct on a control thread. Only this branch incurs the mono conversion and two 480-frame hops of delay.
 pub fn clap_voice(path: &Path, plugin_id: Option<&str>, params: &[(u32, f64)]) -> Result<Effect, String> {
+    clap_voice_controlled(path, plugin_id, params).map(|(effect, _)| effect)
+}
+
+/// Keep the control handle to change parameters while this effect and its audio history stay in the graph.
+pub fn clap_voice_controlled(path: &Path, plugin_id: Option<&str>, params: &[(u32, f64)]) -> Result<(Effect, FxControl), String> {
     let client = nf_fx::FxClient::launch(path, plugin_id)?;
     for &(id, value) in params {
         if !client.set_parameter(id, value) {
@@ -32,5 +37,5 @@ pub fn clap_voice(path: &Path, plugin_id: Option<&str>, params: &[(u32, f64)]) -
         }
     }
     let control = client.control();
-    Ok(Voice::effect(Plugin { client, control }))
+    Ok((Voice::effect(Plugin { client, control: control.clone() }), control))
 }

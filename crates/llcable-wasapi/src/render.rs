@@ -15,6 +15,15 @@ pub struct Playback {
 
 impl Playback {
     pub fn open(id: &str) -> Result<Self, String> {
+        Self::open_shared(id, true)
+    }
+
+    /// Open ordinary shared playback at the default period, with no request to shorten the engine period.
+    pub fn open_default_period(id: &str) -> Result<Self, String> {
+        Self::open_shared(id, false)
+    }
+
+    fn open_shared(id: &str, prefer_minimum: bool) -> Result<Self, String> {
         let device = DeviceEnumerator::new().and_then(|e| e.get_device(id)).map_err(|e| e.to_string())?;
         if device.get_direction() != Direction::Render {
             return Err("Select a playback endpoint for this destination.".into());
@@ -27,7 +36,8 @@ impl Playback {
         }
         let mask = mix.get_dwchannelmask();
         let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, channels, (mask != 0).then_some(mask));
-        let period = if let Ok(periods) = client.get_shared_mode_engine_period(&format)
+        let period = if prefer_minimum
+            && let Ok(periods) = client.get_shared_mode_engine_period(&format)
             && periods.min > 0
             && client.initialize_shared_audio_stream(&format, TimingMode::Events, periods.min).is_ok()
         {

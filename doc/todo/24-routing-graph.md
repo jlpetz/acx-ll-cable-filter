@@ -96,6 +96,48 @@ input and position in the current block. The newly added model starts with fresh
 effects keep their separate racks. Removing the last subscriber from a tail stops its processing. A retired model's
 memory, and an idle CLAP helper if present, can remain until the rack is released.
 
+### Receiving another app's playback on a cable, 2026-11-29
+
+The release probe played a different code on each stereo channel into `LLCable-A In`. The production mixer session
+subscribed to A's WASAPI playback monitor and wrote directly to B's ring with no audio processing. An independent
+recorder on `LLCable-B Out` read 128-frame packets. The probe also recorded `LLCable-A Out` to check that playback
+actually reached the source cable. The player started before the mixer and sent one second of silence before the clip.
+Each coded marker was timestamped after the player submitted its packet, when the mixer saw it and when the B recorder
+read it, all against the same host clock. The test covers packet delivery on the dev VM.
+
+| Shared playback at A In (three starts) | Player to mixer p50 | Mixer to B recorder p50 | Player to B recorder p50 | Player to B recorder p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Default period (480 frames), 960-frame playback target | 19.84–19.90 ms | 14.22–15.69 ms | 34.17–35.59 ms | 39.81–41.60 ms |
+
+All 864,000 frames reached B bit-exact and consecutive, including both clip edges. All 858 markers arrived in
+480-frame monitor packets. Input gaps, ring drops and steady underruns were zero in all three runs. The ring counted
+128–512 silent frames while starting the reader before the clip. The component medians above were measured separately.
+
+**Open compatibility finding.** At the 128-frame shared playback minimum (`IAudioClient3`, 256-frame playback target),
+A's recording output received all 288,000 expected frames. The simultaneous Windows playback monitor delivered only
+silence to the mixer and B. No timing can be assigned to those missing samples. The session kept processing and the
+transport reported zero losses. With the same `IAudioClient3` player explicitly requesting the 480-frame default,
+a separate control run delivered all 96,000 frames to B. Trying the monitor in the native mix format, changing stream
+start order or requesting a small period on the silent keepalive did not restore small-period playback. With no
+keepalive, A Out still received the signal and the monitor supplied no packets. These observations don't establish
+which Windows component separates the two streams.
+
+**Workaround verified on standalone A.** In the mixer, select `LLCable-A Out` as the source feeding B, then play to
+`LLCable-A In` at the 128-frame shared minimum. The mixer read the driver's playback-to-recording loopback in
+128-frame packets. B received all 864,000 coded stereo frames across three starts, with zero gaps, repeats, ring drops
+or steady underruns. All three readers counted 128 silent frames during startup before the clip. Across the three starts
+the player-to-recorder median was 16.37–19.33 ms and p99 was 17.37–19.88 ms (858 markers). These timings include
+the low-period player's 256-frame target fill. Keep A standalone for this route: if an app feeds A's ring, A Out
+receives that feed.
+
+The driver's plain playback-to-recording path and the Windows playback monitor are different sources. A Out can
+carry A's app feed while something else plays into A In. A future direct render tap should retain that distinction
+and cover multiple concurrent playback streams. Its first acceptance cases should include both player periods below and
+a simultaneous independent feed into A. The potential latency gain needs an A/B against this measured route.
+Windows documents the loopback flag on ordinary shared capture and lists only `EVENTCALLBACK` for
+`InitializeSharedAudioStream`. [WASAPI loopback](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording),
+[IAudioClient3 flags](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient3-initializesharedaudiostream).
+
 ### Running the probes
 
 To reproduce, take the virtual source's recording and matching playback IDs from `noise-filter-cli devices`.
@@ -106,6 +148,10 @@ destination. The duration for `switch`, `continuity` and `destinations` caps the
 
 ```powershell
 cargo build --release -p llcable-audio --example branch_probe
+& .\target\release\examples\branch_probe.exe monitor A B 6 default
+# Returns failure on the affected dev VM when A Out receives the test signal and B receives silence.
+& .\target\release\examples\branch_probe.exe monitor A B 6 min
+& .\target\release\examples\branch_probe.exe cable-out A B 6 min
 foreach ($mode in 'dry','rnnoise','rnnoise','dry','dry','rnnoise') {
     & .\target\release\examples\branch_probe.exe $mode $capture $playback A B 6
     if ($LASTEXITCODE) { throw "Probe failed in $mode" }

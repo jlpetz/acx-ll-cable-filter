@@ -428,6 +428,12 @@ fn source(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, c: &Destination
         body.push(caption(format!("Connecting this source to {name} would create a feedback loop.")));
     }
     if let Some(send) = send {
+        if s.owner.is_some() && s.id.starts_with("loopback:") {
+            body.push(caption(
+                "If this monitor is silent with low-latency playback, select the cable’s Out as the source when the cable has no direct feed. \
+                 Otherwise, choose the default shared playback period in the sending app.",
+            ));
+        }
         let shared = app.settings.source_effects.get(&s.id).map(Vec::as_slice).unwrap_or_default();
         let key = s.id.clone();
         let scope = Scope::Source(s.id.clone());

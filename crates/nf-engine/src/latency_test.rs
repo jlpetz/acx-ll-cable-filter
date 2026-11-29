@@ -832,6 +832,9 @@ fn describe_stream(label: &str, s: &StreamInfo) -> String {
     format!("{label}: {} ({} Hz, {} ch, {:.2} ms period{flags})", s.device_name, s.sample_rate, s.channels, s.period_ms)
 }
 
+#[cfg(all(test, feature = "live-probe"))]
+mod silence_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;
