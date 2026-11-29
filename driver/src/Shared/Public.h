@@ -89,8 +89,20 @@ typedef struct _NF_EVENT_LOG {
     PNF_VMIC_EVENT  Slots;
 } NF_EVENT_LOG, *PNF_EVENT_LOG;
 
+// A single pending render-tap request owns this mapping. Only the kernel's fields below drive addressing or decisions.
+// All fields protected by the enclosing loopback lock. Running/Protected count stream transitions even without a tap.
+typedef struct _NF_RENDER_TAP {
+    WDFREQUEST Request;
+    WDFFILEOBJECT File;
+    PKEVENT Event;
+    NF_VMIC_TAP_HEADER* Header;
+    ULONG Running, Protected, PacketFrames, Format, LastState, Sequence;
+    ULONGLONG WriteFrame, ValidFrom;
+} NF_RENDER_TAP;
+
 typedef struct _LOOPBACK_RING {
     KSPIN_LOCK      Lock;
+    NF_RENDER_TAP   Tap;
     PUCHAR          Buffer;                 // LOOPBACK_RING_BYTES, non-paged: Codec_EvtBusDeviceAdd to Codec_EvtDeviceContextCleanup
 
     // Written by the render stream that owns the ring (the first one to run).

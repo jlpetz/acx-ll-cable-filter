@@ -131,7 +131,8 @@ fn accept(pipe: File, child: OwnedHandle) -> io::Result<Session> {
             return Err(denied());
         }
     }
-    let session = Session { child, pipe: Mutex::new(Some(pipe)), connected: true.into(), leases: Mutex::default() };
+    let session =
+        Session { child, pipe: Mutex::new(Some(pipe)), connected: true.into(), leases: Mutex::default(), tap_leases: Mutex::default() };
     session.exchange(None)?;
     Ok(session)
 }
@@ -177,7 +178,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let session = accept(pipe, child.into()).unwrap();
+        let session = Arc::new(accept(pipe, child.into()).unwrap());
         let cables = crate::cables::present().unwrap();
         let id = crate::cables::choose_default(&cables).unwrap().cable.id;
         for _ in 0..2 {
@@ -193,8 +194,25 @@ mod tests {
             session.exchange(Some((STOP, id))).unwrap();
             assert_eq!(ring.header().state.load(Ordering::Acquire) & protocol::STATE_ATTACHED, 0);
         }
-        drop(session.pipe);
+        // The helper grants the caller a read-only view of its own cable and an event it can wait on but cannot signal.
+        let dup = session.exchange(Some((TAP_START, id))).unwrap();
+        // SAFETY: this freshly duplicated section belongs to the caller.
+        let section = unsafe { Owned::new(HANDLE(dup as usize as _)) };
+        assert_eq!(crate::tap::Mapping::map(*section, true).err().and_then(|e| e.raw_os_error()), Some(ERROR_ACCESS_DENIED.0 as i32));
+        let view = crate::tap::Mapping::map(*section, false).unwrap();
+        assert!(view.attached());
+        session.exchange(Some((TAP_STOP, id))).unwrap();
+        assert!(!view.attached());
+        let tap = super::super::tap::open_tap_with(Arc::clone(&session), id).unwrap();
+        assert!(tap.mapping.attached());
+        assert_eq!(session.exchange(Some((TAP_START, id))).unwrap_err().raw_os_error(), Some(ERROR_BUSY.0 as i32));
+        // SAFETY: ask Windows to enforce granted rights on the test's live, wait-only event handle.
+        let forbidden = unsafe { windows::Win32::System::Threading::SetEvent(*tap.wake) };
+        assert_eq!(forbidden.map_err(io_error).unwrap_err().raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
+        // Closing the parent pipe with the tap still open must revoke even the already-mapped view.
+        drop(session.pipe.lock().unwrap().take());
         // SAFETY: owned process handle and a bounded wait. EOF releases the authenticated connection.
         assert_eq!(unsafe { WaitForSingleObject(raw(&session.child), 3000) }, windows::Win32::Foundation::WAIT_OBJECT_0);
+        assert!(!tap.mapping.attached());
     }
 }

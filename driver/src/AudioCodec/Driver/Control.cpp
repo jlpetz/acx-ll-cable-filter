@@ -47,6 +47,7 @@ Environment:
 
 #include "public.h"
 #include "AppRing.h"
+#include "RenderTap.h"
 
 //
 // Interactive users may read aggregate diagnostics. ATTACH and the legacy engineering trace require write access.
@@ -82,6 +83,74 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NF_CONTROL_CONTEXT, NfVmicGetControlContext);
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL   NfVmic_EvtIoDeviceControl;
 static EVT_WDF_REQUEST_CANCEL               NfVmic_EvtRequestCancel;
 static EVT_WDF_FILE_CLEANUP                 NfVmic_EvtFileCleanup;
+static EVT_WDF_IO_IN_CALLER_CONTEXT         NfVmic_InCallerContext;
+static EVT_WDF_REQUEST_CANCEL               NfVmic_CancelTap;
+
+typedef struct _NF_TAP_REQUEST {
+    PKEVENT Event;
+} NF_TAP_REQUEST;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NF_TAP_REQUEST, NfTapRequest);
+
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP NfTapReleaseEvent;
+
+_Use_decl_annotations_
+static VOID NfTapReleaseEvent(WDFOBJECT Object)
+{
+    PKEVENT event = NfTapRequest(Object)->Event;
+    if (event != NULL)
+    {
+        ObDereferenceObject(event);
+    }
+}
+
+// A HANDLE is meaningful only in the opener's process. Queue callbacks can run in a different process.
+_Use_decl_annotations_
+static VOID NfVmic_InCallerContext(WDFDEVICE Device, WDFREQUEST Request)
+{
+    WDF_REQUEST_PARAMETERS params;
+    WDF_REQUEST_PARAMETERS_INIT(&params);
+    WdfRequestGetParameters(Request, &params);
+    NTSTATUS status = STATUS_SUCCESS;
+    if (params.Type == WdfRequestTypeDeviceControl && params.Parameters.DeviceIoControl.IoControlCode == NF_VMIC_IOCTL_TAP)
+    {
+        if (WdfRequestGetRequestorMode(Request) != UserMode || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        {
+            WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+            return;
+        }
+        NF_VMIC_TAP_IN* input;
+        size_t bytes;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*input), (PVOID*)&input, &bytes);
+        if (NT_SUCCESS(status))
+        {
+            if (input->Version != NF_VMIC_TAP_VERSION)
+                status = STATUS_REVISION_MISMATCH;
+            else if (bytes != sizeof(*input) || input->Magic != NF_VMIC_MAGIC || input->Bytes != sizeof(*input) || input->Reserved != 0)
+                status = STATUS_INVALID_PARAMETER;
+        }
+        if (NT_SUCCESS(status))
+        {
+            WDF_OBJECT_ATTRIBUTES attributes;
+            WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NF_TAP_REQUEST);
+            attributes.EvtCleanupCallback = NfTapReleaseEvent;
+            NF_TAP_REQUEST* context;
+            status = WdfObjectAllocateContext(Request, &attributes, (PVOID*)&context);
+            if (NT_SUCCESS(status))
+            {
+                status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)input->EventHandle, EVENT_MODIFY_STATE, *ExEventObjectType,
+                                                   UserMode, (PVOID*)&context->Event, NULL);
+            }
+        }
+    }
+    if (NT_SUCCESS(status))
+    {
+        status = WdfDeviceEnqueueRequest(Device, Request);
+    }
+    if (!NT_SUCCESS(status))
+    {
+        WdfRequestComplete(Request, status);
+    }
+}
 
 //
 // The control device a file object belongs to, its context: WdfFileObjectGetDevice, up to DISPATCH_LEVEL (wdffileobject.h).
@@ -95,6 +164,98 @@ NfVmic_ControlOfFile(
     WDFDEVICE device = (File != NULL) ? WdfFileObjectGetDevice(File) : NULL;
 
     return (device != NULL) ? NfVmicGetControlContext(device) : NULL;
+}
+
+// Called under the loopback lock. Completion afterwards can release the MDL and its request-owned event reference.
+static VOID NfTapUnpublish(NF_RENDER_TAP* tap)
+{
+    NfTapBegin(tap);
+    NfTapEnd(tap, 0);
+    tap->Header = NULL;
+    tap->Event = NULL;
+    tap->Request = NULL;
+    tap->File = NULL;
+}
+
+_Use_decl_annotations_
+static VOID NfVmic_CancelTap(WDFREQUEST Request)
+{
+    PNF_CONTROL_CONTEXT control = NfVmic_ControlOfFile(WdfRequestGetFileObject(Request));
+    if (control == NULL || !ExAcquireRundownProtection(&control->Rundown))
+    {
+        WdfRequestComplete(Request, STATUS_DEVICE_REMOVED);
+        return;
+    }
+    PNF_APP_RING app = &control->Cable->Ring;
+    KIRQL irql;
+    KeAcquireSpinLock(&app->Lock, &irql);
+    BOOLEAN removing = app->Removing;
+    PLOOPBACK_RING loop = app->Loopback;
+    KeAcquireSpinLockAtDpcLevel(&loop->Lock);
+    if (loop->Tap.Request == Request)
+    {
+        NfTapUnpublish(&loop->Tap);
+    }
+    KeReleaseSpinLockFromDpcLevel(&loop->Lock);
+    KeReleaseSpinLock(&app->Lock, irql);
+    WdfRequestComplete(Request, removing ? STATUS_DEVICE_REMOVED : STATUS_CANCELLED);
+    ExReleaseRundownProtection(&control->Rundown);
+}
+
+static VOID NfVmic_Tap(PNF_CABLE Cable, WDFREQUEST Request, size_t OutputBytes)
+{
+    if (OutputBytes != NF_VMIC_TAP_BYTES)
+    {
+        WdfRequestComplete(Request, STATUS_INVALID_BUFFER_SIZE);
+        return;
+    }
+    PMDL mdl;
+    NTSTATUS status = WdfRequestRetrieveOutputWdmMdl(Request, &mdl);
+    if (!NT_SUCCESS(status) || mdl->Next != NULL || MmGetMdlByteCount(mdl) != OutputBytes || MmGetMdlByteOffset(mdl) != 0)
+    {
+        WdfRequestComplete(Request, NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status);
+        return;
+    }
+    NF_VMIC_TAP_HEADER* header = (NF_VMIC_TAP_HEADER*)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+    if (header == NULL)
+    {
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+    PLOOPBACK_RING loop = Cable->Ring.Loopback;
+    WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
+    KIRQL irql;
+    KeAcquireSpinLock(&Cable->Ring.Lock, &irql);
+    KeAcquireSpinLockAtDpcLevel(&loop->Lock);
+    NF_RENDER_TAP* tap = &loop->Tap;
+    if (Cable->Ring.Removing)
+        status = STATUS_DEVICE_REMOVED;
+    else if (NfVmicGetFileContext(file)->CleanedUp)
+        status = STATUS_CANCELLED;
+    else if (tap->Request != NULL)
+        status = STATUS_DEVICE_BUSY;
+    else
+        status = WdfRequestMarkCancelableEx(Request, NfVmic_CancelTap);
+    if (NT_SUCCESS(status))
+    {
+        tap->File = file;
+        tap->Request = Request;
+        tap->Event = NfTapRequest(Request)->Event;
+        tap->Header = header;
+        tap->Sequence = 0;
+        tap->WriteFrame = tap->ValidFrom = 0;
+        NfTapBegin(tap);
+        header->Magic = NF_VMIC_MAGIC;
+        header->Version = NF_VMIC_TAP_VERSION;
+        RtlZeroMemory(header->Reserved, sizeof(header->Reserved));
+        NfTapEnd(tap, NfTapState(tap));
+    }
+    KeReleaseSpinLockFromDpcLevel(&loop->Lock);
+    KeReleaseSpinLock(&Cable->Ring.Lock, irql);
+    if (!NT_SUCCESS(status))
+    {
+        WdfRequestComplete(Request, status);
+    }
 }
 
 //
@@ -203,12 +364,25 @@ NfVmic_DetachFile(
 {
     KIRQL           oldIrql;
     WDFREQUEST      request = NULL;
+    WDFREQUEST      tapRequest = NULL;
     NTSTATUS        status = STATUS_SUCCESS;
 
     KeAcquireSpinLock(&Ring->Lock, &oldIrql);
     // In the same locked section as the detach: an ATTACH on File still on its way either was published before this (and is
     // ended below) or finds the flag and is refused.
     NfVmicGetFileContext(File)->CleanedUp = TRUE;
+    PLOOPBACK_RING loop = Ring->Loopback;
+    KeAcquireSpinLockAtDpcLevel(&loop->Lock);
+    if (loop->Tap.File == File)
+    {
+        tapRequest = loop->Tap.Request;
+        if (WdfRequestUnmarkCancelable(tapRequest) == STATUS_CANCELLED)
+        {
+            tapRequest = NULL; // the cancel callback completes the unpublished request
+        }
+        NfTapUnpublish(&loop->Tap);
+    }
+    KeReleaseSpinLockFromDpcLevel(&loop->Lock);
     if (Ring->Request != NULL && Ring->File == File)
     {
         request = Ring->Request;
@@ -219,6 +393,10 @@ NfVmic_DetachFile(
     }
     KeReleaseSpinLock(&Ring->Lock, oldIrql);
 
+    if (tapRequest != NULL)
+    {
+        WdfRequestComplete(tapRequest, STATUS_CANCELLED);
+    }
     if (request != NULL)
     {
         DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_INFO_LEVEL, "AudioCodec: app ring detached (handle closed)\n");
@@ -747,6 +925,9 @@ NfVmic_EvtIoDeviceControl(
 
     switch (IoControlCode)
     {
+    case NF_VMIC_IOCTL_TAP:
+        NfVmic_Tap(control->Cable, Request, OutputBufferLength);
+        break;
     case NF_VMIC_IOCTL_ATTACH:
         NfVmic_Attach(control->Cable, Request, OutputBufferLength, InputBufferLength);
         break;
@@ -822,6 +1003,7 @@ NfVmic_CreateControlDevice(
     WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK, NfVmic_EvtFileCleanup);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttributes, NF_VMIC_FILE_CONTEXT);
     WdfDeviceInitSetFileObjectConfig(init, &fileConfig, &fileAttributes);
+    WdfDeviceInitSetIoInCallerContextCallback(init, NfVmic_InCallerContext);
 
     //
     // On success WdfDeviceCreate takes the init (and sets it to NULL). A name another device holds fails here with

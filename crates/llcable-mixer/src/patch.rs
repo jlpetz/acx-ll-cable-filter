@@ -195,6 +195,16 @@ pub struct Source {
     pub channels: u16,
 }
 
+impl Source {
+    fn is_render_tap(&self) -> bool {
+        self.owner.is_some() && self.id.starts_with("loopback:")
+    }
+
+    pub fn playback(&self) -> Option<&str> {
+        self.id.strip_prefix("loopback:").or_else(|| self.id.strip_prefix("wasapi-loopback:"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Destination {
     pub id: String,
@@ -205,9 +215,9 @@ pub struct Destination {
 impl Destination {
     pub fn receives_itself(&self, source: &Source) -> bool {
         if let Some(cable) = self.cable {
-            source.owner == Some(cable)
+            source.owner == Some(cable) && source.playback().is_none()
         } else {
-            source.id.strip_prefix("loopback:") == self.id.strip_prefix("play:")
+            source.playback().zip(self.id.strip_prefix("play:")).is_some_and(|(from, to)| from.eq_ignore_ascii_case(to))
         }
     }
 }
@@ -222,7 +232,7 @@ impl Inventory {
     pub fn read() -> Result<Self, String> {
         let cables = llcable_control::cables().map_err(|e| format!("Cable discovery failed: {e}"))?;
         let devices = llcable_control::voice::list_devices().map_err(|e| e.to_string())?;
-        let sources = devices.iter().map(|d| Self::source(&cables, d)).collect();
+        let sources = devices.iter().flat_map(|d| Self::sources(&cables, d)).collect();
         let mut outputs: Vec<_> = cables
             .iter()
             .map(|c| Destination {
@@ -245,18 +255,40 @@ impl Inventory {
         Ok(Self { cables, sources, outputs })
     }
 
-    fn source(cables: &[CableInfo], d: &DeviceInfo) -> Source {
+    fn sources(cables: &[CableInfo], d: &DeviceInfo) -> impl Iterator<Item = Source> {
         let owner = cables.iter().find(|cable| cable.ports.iter().any(|port| port.id.eq_ignore_ascii_case(&d.id))).map(|c| c.id);
         let (id, label) = if d.flow == Flow::Render {
-            (format!("loopback:{}", d.selection()), format!("{} · playback monitor", nf_gui::picker_name(d)))
+            let kind = if owner.is_some() { "render tap" } else { "playback monitor" };
+            (format!("loopback:{}", d.selection()), format!("{} · {kind}", nf_gui::picker_name(d)))
         } else {
             (d.selection().to_owned(), nf_gui::picker_name(d).to_owned())
         };
-        Source { id, label, owner, channels: d.channels }
+        let primary = Source { id, label, owner, channels: d.channels };
+        let monitor = primary.is_render_tap().then(|| Source {
+            id: format!("wasapi-loopback:{}", d.selection()),
+            label: format!("{} · Windows shared monitor", nf_gui::picker_name(d)),
+            owner,
+            channels: d.channels,
+        });
+        std::iter::once(primary).chain(monitor)
     }
 
     pub fn label(&self, id: &str) -> String {
         self.sources.iter().find(|s| s.id == id).map(|s| s.label.clone()).unwrap_or_else(|| format!("Unavailable source ({id})"))
+    }
+
+    pub fn needs_cable_audio(&self, settings: &Settings) -> bool {
+        let tap = |id: &str| self.sources.iter().any(|s| s.id == id && s.is_render_tap());
+        let sidechain =
+            |stage: &Stage| stage.enabled && matches!(stage.kind, Kind::Aec | Kind::Duck) && stage.key.as_deref().is_some_and(tap);
+        settings.mixes.iter().filter(|(_, mix)| !mix.sends.is_empty()).any(|(id, mix)| {
+            self.outputs.iter().any(|out| out.cable.is_some() && &out.id == id)
+                || mix.effects.iter().any(sidechain)
+                || mix.sends.iter().any(|s| {
+                    let shared = settings.source_effects.get(&s.source).map(Vec::as_slice).unwrap_or_default();
+                    tap(&s.source) || s.effects.iter().chain(&shared[..s.depth(shared.len())]).any(sidechain)
+                })
+        })
     }
 }
 
@@ -352,7 +384,7 @@ fn input_tap(inputs: &mut Vec<String>, published: &BTreeMap<CableId, usize>, id:
     let source = inventory.sources.iter().find(|s| s.id == id).ok_or_else(|| format!("A selected source is unavailable: {id}"))?;
     // A cable Out already produced by this session is exactly the graph's output samples. A playback monitor
     // instead captures what other apps play to the cable's In, even while this graph feeds its Out.
-    if !id.starts_with("loopback:")
+    if source.playback().is_none()
         && let Some(bus) = source.owner.and_then(|owner| published.get(&owner))
     {
         return Ok(Tap::Bus(*bus));
@@ -375,9 +407,9 @@ fn ordered_outputs<'a>(settings: &Settings, inv: &'a Inventory) -> Result<Vec<&'
             if output.receives_itself(source) {
                 return Err(format!("{} would feed back into {}. Change a source or destination.", source.label, output.name));
             }
-            // A recording on an LLCable may already be a bus. Monitoring a playback device is always an independent WASAPI input.
-            let dependency = if let Some(monitor) = key.strip_prefix("loopback:") {
-                inv.outputs.iter().find(|o| o.id.strip_prefix("play:") == Some(monitor))
+            // A recording on an LLCable may already be a bus. A render tap follows cable In, independently of the direct Out.
+            let dependency = if source.playback().is_some() {
+                inv.outputs.iter().find(|o| o.cable.is_none() && o.receives_itself(source))
             } else {
                 source.owner.and_then(|owner| inv.outputs.iter().find(|o| o.cable == Some(owner)))
             };
@@ -591,8 +623,12 @@ fn source_segments(settings: &Settings, inventory: &Inventory, previous: Option<
                 if stage.enabled
                     && matches!(stage.kind, Kind::Aec | Kind::Duck)
                     && let Some(key) = &stage.key
-                    && !key.starts_with("loopback:")
-                    && inventory.sources.iter().find(|s| s.id == *key).and_then(|s| s.owner).is_some_and(|c| active_outputs.contains(&c))
+                    && inventory
+                        .sources
+                        .iter()
+                        .find(|s| s.id == *key && s.playback().is_none())
+                        .and_then(|s| s.owner)
+                        .is_some_and(|c| active_outputs.contains(&c))
                 {
                     // An earlier tap can even feed the cable that supplies this key. Publish it before this stage.
                     cuts.insert(i);
@@ -1150,6 +1186,68 @@ mod tests {
         s.toggle("play:speaker", "loopback:speaker");
         assert!(plan(&s, &inv).err().unwrap().contains("feed back"));
     }
+
+    #[test]
+    fn a_cables_playback_remains_an_independent_source_when_the_same_graph_feeds_its_recording_side() {
+        let mut inv = inventory();
+        inv.sources.push(Source { id: "loopback:A".into(), label: "A In".into(), owner: Some(CableId(1)), channels: 2 });
+        let [a, b] = [1, 2].map(|i| CableId(i).to_string());
+        let mut s = Settings::default();
+        s.toggle(&a, "mic");
+        s.toggle(&b, "loopback:A");
+        let p = plan(&s, &inv).unwrap();
+        assert!(p.channels.inputs.iter().any(|id| id == "loopback:A"));
+        s.toggle(&a, "loopback:A");
+        assert!(plan(&s, &inv).is_ok());
+
+        let mut external = Settings::default();
+        external.toggle("play:speaker", "mic");
+        assert!(!inv.needs_cable_audio(&external));
+        let mut duck = Stage::new(Kind::Duck);
+        duck.key = Some("loopback:A".into());
+        external.mixes.get_mut("play:speaker").unwrap().effects.push(duck);
+        assert!(inv.needs_cable_audio(&external));
+    }
+
+    #[test]
+    fn cable_playback_picker_retains_both_choices_and_only_a_driver_tap_requires_audio_access() {
+        let mut inv = inventory();
+        let selection = format!("acx-ll-cable:{}/speakers", CableId(1));
+        let d = DeviceInfo {
+            id: "endpoint".into(),
+            cable_selection: Some(selection.clone()),
+            name: "LLCable-A In".into(),
+            flow: Flow::Render,
+            is_default: false,
+            is_default_communications: false,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        inv.cables[0].ports.push(llcable_control::Port {
+            role: llcable_control::EndpointKind::Speakers,
+            name: d.name.clone(),
+            id: d.id.clone(),
+            active: true,
+        });
+        let sources: Vec<_> = Inventory::sources(&inv.cables, &d).collect();
+        let tap = format!("loopback:{selection}");
+        let monitor = format!("wasapi-loopback:{selection}");
+        assert_eq!(sources.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [tap.as_str(), monitor.as_str()]);
+        assert_eq!(Inventory::sources(&[], &d).count(), 1);
+        let playback = Destination { id: format!("play:{selection}"), name: d.name.clone(), cable: None };
+        assert!(sources.iter().all(|s| playback.receives_itself(s) && !inv.outputs[0].receives_itself(s)));
+        inv.sources.extend(sources);
+        let mut settings = Settings::default();
+        settings.toggle("play:speaker", &monitor);
+        assert!(!inv.needs_cable_audio(&settings));
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored = serde_json::from_str(&saved).unwrap();
+        assert_eq!(plan(&restored, &inv).unwrap().config.inputs.as_slice(), std::slice::from_ref(&monitor));
+        settings.toggle("play:speaker", &monitor);
+        settings.toggle("play:speaker", &tap);
+        assert!(inv.needs_cable_audio(&settings));
+    }
+
     #[test]
     fn saved_route_round_trips_and_retains_missing_sources_until_reconnected() {
         let mut a = Settings::default();

@@ -1,5 +1,5 @@
-//! A user-approved connection to the virtual cables. The elevated helper owns one handle and pending request per active cable.
-//! The caller writes directly into the anonymous ring section supplied for each selected cable.
+//! A user-approved connection to the virtual cables. The elevated helper owns independent feed and render-tap requests.
+//! The caller writes directly to each selected feed and can receive a read-only view and wait-only event for each selected tap.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -20,11 +20,16 @@ use crate::{Attachment, Device, RingMemory, protocol};
 
 mod connection;
 mod helper;
+mod tap;
+pub(crate) use tap::{BrokerTap, open_tap};
 
 /// The production ring size, fixed so an ordinary caller cannot request unbounded locked memory through the helper.
 pub const LIVE_CAPACITY: u32 = 8192;
 const START: u8 = 1;
 const STOP: u8 = 2;
+const TAP_START: u8 = 3;
+const TAP_EVENT: u8 = 4;
+const TAP_STOP: u8 = 5;
 const IO_LIMIT: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(10);
 static APPROVED: Mutex<Option<Arc<Session>>> = Mutex::new(None);
@@ -45,7 +50,7 @@ fn available(pipe: &File) -> io::Result<usize> {
     Ok(bytes as usize)
 }
 
-/// Fixed-size response. A Win32 error or a section newly duplicated into the receiving process, never a process or driver handle.
+/// Fixed-size response. A Win32 error, zero, or a newly duplicated section or tap event in the receiving process.
 fn reply(pipe: &mut File, result: io::Result<u64>) -> io::Result<()> {
     let (code, handle) = match result {
         Ok(handle) => (0, handle),
@@ -62,6 +67,7 @@ struct Session {
     pipe: Mutex<Option<File>>,
     connected: AtomicBool,
     leases: Mutex<Leases>,
+    tap_leases: Mutex<Leases>,
 }
 
 /// A removed cable can reappear while its previous writer still owns a mapping. Its later Drop must not

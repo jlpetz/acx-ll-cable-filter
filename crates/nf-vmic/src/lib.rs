@@ -17,6 +17,8 @@
 //!   publishes `write_frame`).
 //! - [`device`]: [`Device`] (a cable's control device: open, STATS) and [`Attachment`] (the pending ATTACH; detached by
 //!   cancelling it, with one wait).
+//! - [`tap`]: independent, event-driven observation of a cable's played stereo packets via a read-only history, directly
+//!   or through the same approved broker as the live feed.
 //! - [`latency`]: the arithmetic of the tool's latency mode: preallocated logs, a packet's frames decoded back to frame
 //!   numbers, publication-to-receipt latency per frame, and nearest-rank percentiles.
 //! - [`identity`]: a cable's names (TODO 19, the per-cable design): its identity, its label and its device node's fixed
@@ -54,6 +56,7 @@ pub mod roles;
 pub mod sessions;
 pub mod setup;
 pub mod signal;
+pub mod tap;
 pub mod variant;
 pub mod win_error;
 

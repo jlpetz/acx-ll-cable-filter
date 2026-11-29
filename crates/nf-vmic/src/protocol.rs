@@ -43,6 +43,9 @@ pub const IOCTL_ATTACH: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x800, METHOD_OUT_DI
 /// `NF_VMIC_IOCTL_STATS`: no input; output a [`Stats`].
 pub const IOCTL_STATS: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
 pub(crate) const IOCTL_DIAGNOSTICS: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS);
+/// Pending while the driver publishes played packets into the supplied per-cable render-tap view.
+pub(crate) const IOCTL_TAP: u32 = ctl_code(FILE_DEVICE_UNKNOWN, 0x803, METHOD_OUT_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+const _: () = assert!(IOCTL_TAP == 0x0022_E00E);
 /// The passive control panel ABI. No process identities or sample data.
 #[repr(C)]
 #[derive(Default)]

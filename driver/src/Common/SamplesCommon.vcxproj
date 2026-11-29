@@ -168,6 +168,7 @@
     <ClInclude Include="CircuitHelper.h" />
     <ClInclude Include="PacketSize.h" />
     <ClInclude Include="AppRing.h" />
+    <ClInclude Include="RenderTap.h" />
     <ClInclude Include="..\Shared\nf_vmic.h" />
     <ClInclude Include="..\Shared\Cable.h" />
     <ClInclude Include="KeywordDetector.h" />

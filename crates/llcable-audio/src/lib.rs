@@ -1,8 +1,10 @@
 //! Native 48 kHz stereo capture and routing to direct cable feeds or WASAPI playback.
-//! A session captures each selected source once. The first source clocks the graph. Other input clocks have bounded,
+//! A session captures each selected source once. The first source normally clocks the graph. A mix of cable render taps uses
+//! a common 128-frame clock, so playback starting or stopping on one input cannot interrupt another. Other input clocks have bounded,
 //! independently compensated buffers. All direct cable sinks receive their bus in the same wake, on the capture thread.
 //! Each external playback device consumes from its own bounded lock-free queue on a separate MMCSS thread.
 
+mod capture;
 mod clock;
 mod edits;
 mod inputs;
@@ -16,11 +18,12 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use capture::{IdleClock, Input};
 use clock::{Follower, Frame};
 use llcable_routing::{Bus, Router, RoutingError};
 pub use llcable_sdk::CableId;
+use llcable_wasapi::Packet;
 use llcable_wasapi::sched::{Com, Mmcss, MmcssPriority};
-use llcable_wasapi::{Capture, Packet};
 use windows::Win32::Foundation::{HANDLE, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 
@@ -28,7 +31,8 @@ const MAX_SOURCES: usize = 64; // WaitForMultipleObjects' maximum.
 
 pub struct RouteConfig {
     /// One WASAPI recording endpoint ID or persisted `acx-ll-cable:<id>/<role>` per captured source.
-    /// Prefix a render endpoint with `loopback:` to capture the playback mix, including a speaker reference for AEC.
+    /// Prefix a render endpoint with `loopback:` to capture its mix. LLCable inputs use the driver render tap, independent of the
+    /// direct feed. Other devices use WASAPI loopback. `wasapi-loopback:` explicitly selects Windows playback monitor on either kind.
     pub inputs: Vec<String>,
     /// One cable attachment per destination. Cable identities survive removal and reinstallation.
     pub cables: Vec<CableId>,
@@ -78,6 +82,11 @@ struct Meter {
 
 impl Meter {
     fn update(&self, packet: &[Frame]) {
+        self.measure(packet);
+        self.frames.fetch_add(packet.len() as u64, Relaxed);
+    }
+
+    fn measure(&self, packet: &[Frame]) {
         let mut peak = [0f32; 2];
         let mut square = [0f64; 2];
         for frame in packet {
@@ -92,7 +101,6 @@ impl Meter {
             let rms = (square[c] / packet.len().max(1) as f64).sqrt() as f32;
             self.rms[c].store(rms.to_bits(), Relaxed);
         }
-        self.frames.fetch_add(packet.len() as u64, Relaxed);
     }
 
     fn level(&self) -> Level {
@@ -242,7 +250,7 @@ impl Drop for Session {
 }
 
 struct Source {
-    capture: Capture,
+    capture: Input,
     buffer: Box<[Frame]>,
     expected: Option<u64>,
 }
@@ -255,7 +263,7 @@ fn event_ready(handle: HANDLE, index: usize, wake: WAIT_EVENT) -> bool {
 
 impl Source {
     fn read(&mut self, meter: &Meter) -> Result<Option<Packet>, String> {
-        let packet = self.capture.read(&mut self.buffer).map_err(|e| e.to_string())?;
+        let packet = self.capture.read(&mut self.buffer, meter)?;
         if let Some(p) = packet {
             if let (Some(position), Some(expected)) = (p.position, self.expected) {
                 meter.lost.fetch_add(position.saturating_sub(expected), Relaxed);
@@ -265,6 +273,33 @@ impl Source {
         }
         Ok(packet)
     }
+
+    fn collect(&mut self, queue: &mut Follower, meter: &Meter) -> Result<(), String> {
+        let before = queue.lost;
+        while let Some(p) = self.read(meter)? {
+            queue.push(&self.buffer[..p.frames]);
+            if self.capture.exclusive() {
+                break;
+            }
+        }
+        meter.lost.fetch_add(queue.lost - before, Relaxed);
+        Ok(())
+    }
+}
+
+fn mix_follower(source: &Source, queue: &mut Follower, buffer: &mut [Frame], meter: &Meter, synced_taps: bool) {
+    let before = queue.lost;
+    if source.capture.needs_silent_clock() {
+        queue.render_idle(buffer);
+        // Last real samples may have been read on the same wake as Stop. Show their level through the queued tail.
+        meter.measure(buffer);
+    } else if synced_taps && source.capture.is_tap() {
+        queue.render_synced(buffer);
+    } else {
+        queue.set_period(source.capture.period());
+        queue.render(buffer);
+    }
+    meter.lost.fetch_add(queue.lost - before, Relaxed);
 }
 
 type Started = Result<(edits::StreamFormat, Vec<outputs::Destination>), String>;
@@ -277,8 +312,8 @@ fn run(
     let destinations = outputs::Plan::prepare(&config, &[], &origins, paused)?;
     let mut sources = Vec::with_capacity(ids.len());
     for (id, meter) in ids.iter().zip(&state.inputs) {
-        let capture = Capture::open(id).map_err(|e| format!("Could not open recording endpoint {id}: {e}"))?;
-        meter.period.store(capture.info().period as u32, Relaxed);
+        let capture = Input::open(id)?;
+        meter.period.store(capture.period() as u32, Relaxed);
         let buffer = vec![[0.; 2]; capture.capacity()].into_boxed_slice();
         sources.push(Source { capture, buffer, expected: None });
     }
@@ -286,69 +321,109 @@ fn run(
     let mut router = Router::new(48_000, max_frames, sources.len(), config.buses).map_err(|e| e.to_string())?;
     init();
     router.prepare_thread();
-    let format = edits::StreamFormat { max_frames, period: sources[0].capture.info().period, origins };
+    let sync_group = sources[0].capture.is_tap() && sources.len() > 1;
+    let period = if sync_group { capture::IDLE_FRAMES } else { sources[0].capture.period() };
+    let format = edits::StreamFormat { max_frames, period, origins };
     let mut outputs = destinations.open(&format)?;
     let outputs::Plan { destinations, .. } = destinations;
     let n_inputs = sources.len();
-    let handles: Vec<_> = sources.iter().map(|s| s.capture.event()).collect();
+    let mut handles = Vec::with_capacity(sources.len() + 1);
+    handles.extend(sources.iter().map(|s| s.capture.event()));
     let (master, rest) = sources.split_first_mut().unwrap();
+    let mut group_master = sync_group.then(|| (Follower::new(max_frames, master.capture.period()), vec![[0.; 2]; max_frames]));
     let mut followers: Vec<_> = rest
         .iter()
         .map(|s| {
-            let queue = Follower::new(max_frames.max(s.capture.capacity()), s.capture.info().period.max(master.capture.info().period));
+            let queue = Follower::new(max_frames.max(s.capture.capacity()), s.capture.period().max(master.capture.period()));
             (queue, vec![[0.; 2]; max_frames].into_boxed_slice())
         })
         .collect();
+    let mut idle_clock = master.capture.is_tap().then(IdleClock::new).transpose()?;
     let mmcss = Mmcss::enter(MmcssPriority::Critical);
     // Start secondary endpoints first. Their first buffers can arrive before the master wakes.
     for s in rest.iter().chain(std::iter::once(&*master)) {
-        s.capture.start().map_err(|e| e.to_string())?;
+        s.capture.start()?;
     }
     state.running.store(true, Relaxed);
     let _ = started.send(Ok((format, destinations)));
     let mut last_master = Instant::now();
     while !state.stop.load(Relaxed) {
-        // SAFETY: every handle belongs to a live, started Capture on this thread; count is checked at startup.
+        let idle_handle = match &mut idle_clock {
+            Some(clock) => clock.wait_handle(group_master.is_some() || master.capture.needs_silent_clock())?,
+            None => None,
+        };
+        if let Some(timer) = idle_handle {
+            if n_inputs == MAX_SOURCES {
+                // With all 64 wait slots occupied, this idle source checks for a new player at its next 128-frame tick.
+                handles[0] = timer;
+            } else {
+                handles.push(timer);
+            }
+        }
+        // SAFETY: all handles belong to live streams or this worker's timer. The count never exceeds MAX_SOURCES.
         let wake = unsafe { WaitForMultipleObjects(&handles, false, 50) };
+        let timer_index = if n_inputs == MAX_SOURCES { 0 } else { n_inputs };
+        if idle_handle.is_some() && wake.0 == WAIT_OBJECT_0.0 + timer_index as u32 {
+            idle_clock.as_mut().unwrap().timer_fired();
+        }
+        handles.truncate(n_inputs);
+        handles[0] = master.capture.event();
         if wake == WAIT_FAILED {
             return Err(std::io::Error::last_os_error().to_string());
         }
         edits.apply_pending(&mut router, &mut outputs);
         for (i, ((source, (queue, _)), meter)) in rest.iter_mut().zip(&mut followers).zip(&state.inputs[1..]).enumerate() {
-            if source.capture.info().exclusive && !event_ready(handles[i + 1], i + 1, wake) {
+            if source.capture.exclusive() && !event_ready(handles[i + 1], i + 1, wake) {
                 continue;
             }
-            while let Some(p) = source.read(meter)? {
-                let before = queue.lost;
-                queue.push(&source.buffer[..p.frames]);
-                meter.lost.fetch_add(queue.lost - before, Relaxed);
-                if source.capture.info().exclusive {
-                    break;
-                }
-            }
+            source.collect(queue, meter)?;
         }
-        if last_master.elapsed() >= Duration::from_secs(2) {
+        if !master.capture.is_tap() && last_master.elapsed() >= Duration::from_secs(2) {
             return Err("The clock source stopped delivering audio.".into());
         }
-        if master.capture.info().exclusive && !event_ready(handles[0], 0, wake) {
+        if master.capture.exclusive() && !event_ready(handles[0], 0, wake) {
             continue;
         }
-        while let Some(p) = master.read(&state.inputs[0])? {
-            last_master = Instant::now();
-            let n = p.frames;
+        if let Some((queue, _)) = &mut group_master {
+            master.collect(queue, &state.inputs[0])?;
+        }
+        let mut first = true;
+        loop {
             let mut views: [&[Frame]; MAX_SOURCES] = [&[]; MAX_SOURCES];
-            views[0] = &master.buffer[..n];
-            for (((queue, buffer), view), meter) in followers.iter_mut().zip(&mut views[1..n_inputs]).zip(&state.inputs[1..]) {
-                let before = queue.lost;
-                queue.render(&mut buffer[..n]);
-                meter.lost.fetch_add(queue.lost - before, Relaxed);
+            let n = if let Some((queue, buffer)) = &mut group_master {
+                let Some(n) = idle_clock.as_mut().unwrap().take_due(max_frames) else { break };
+                mix_follower(master, queue, &mut buffer[..n], &state.inputs[0], true);
+                views[0] = &buffer[..n];
+                n
+            } else if let Some(p) = master.read(&state.inputs[0])? {
+                last_master = Instant::now();
+                if let Some(clock) = &mut idle_clock {
+                    clock.packet(last_master, p.frames, first, master.capture.needs_silent_clock());
+                    first = false;
+                }
+                views[0] = &master.buffer[..p.frames];
+                p.frames
+            } else if master.capture.needs_silent_clock()
+                && let Some(n) = idle_clock.as_mut().and_then(|c| c.take_due(master.buffer.len()))
+            {
+                master.buffer[..n].fill([0.; 2]);
+                state.inputs[0].update(&master.buffer[..n]);
+                views[0] = &master.buffer[..n];
+                n
+            } else {
+                break;
+            };
+            for ((((queue, buffer), view), meter), source) in
+                followers.iter_mut().zip(&mut views[1..n_inputs]).zip(&state.inputs[1..]).zip(rest.iter())
+            {
+                mix_follower(source, queue, &mut buffer[..n], meter, sync_group);
                 *view = &buffer[..n];
             }
             router.process_stereo(&views[..n_inputs]).map_err(|e| e.to_string())?;
             for output in &mut outputs {
                 output.write(&router);
             }
-            if master.capture.info().exclusive {
+            if master.capture.exclusive() {
                 break;
             }
         }

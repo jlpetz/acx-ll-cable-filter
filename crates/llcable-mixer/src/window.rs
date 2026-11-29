@@ -685,7 +685,7 @@ impl Component for Mixer {
             Msg::Authorize => {}
             Msg::Authorized(result) => {
                 self.granting = false;
-                self.notice = Some(result.map(|_| "Direct feed is available for this session.".into()));
+                self.notice = Some(result.map(|_| "Cable feeds and render taps are available for this session.".into()));
             }
             Msg::RouteTick => {
                 self.route_clock = None;

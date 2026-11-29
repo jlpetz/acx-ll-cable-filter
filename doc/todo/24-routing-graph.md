@@ -144,12 +144,44 @@ Per-run player-to-recorder p50 was 15.50–17.38 ms and p99 was 17.30–19.45 ms
 checks the rarer delayed startup update as well as real starvation at and beyond the first publication's end.
 
 The driver's plain playback-to-recording path and the Windows playback monitor are different sources. A Out can
-carry A's app feed while something else plays into A In. A future direct render tap should retain that distinction
-and cover multiple concurrent playback streams. Its first acceptance cases should include both player periods below and
-a simultaneous independent feed into A. The potential latency gain needs an A/B against this measured route.
+carry A's app feed while something else plays into A In. This motivated reading A In directly in the driver.
 Windows documents the loopback flag on ordinary shared capture and lists only `EVENTCALLBACK` for
 `InitializeSharedAudioStream`. [WASAPI loopback](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording),
 [IAudioClient3 flags](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient3-initializesharedaudiostream).
+
+### Direct per-cable render tap, 2026-11-29
+
+The SDK reads the finalized playback packets directly from each cable. A separate writer fed A Out a continuous,
+distinct stereo signal throughout these tests. B subscribed to A In through the production mixer session. B received
+all **1,152,000 coded stereo frames** across four starts per playback period, including both clip edges. A's recorder
+kept its own feed. There were zero input gaps, ring drops or active underruns. The B reader initially consumed
+128–512 silent frames before the first publication. Those startup frames are counted separately.
+
+| Shared player at A In | Player submission to mixer p50 | Player submission to B recorder p50 | Player submission to B recorder p99 |
+| --- | ---: | ---: | ---: |
+| 128 frames, 256-frame playback target | 12.73–12.78 ms | 16.31–17.34 ms | 17.33–18.01 ms |
+| 480 frames, 960-frame playback target | 40.06–40.18 ms | 56.35–56.82 ms | 61.64–62.21 ms |
+
+Times are host receipt measurements on virtual devices under Driver Verifier. A control with the Windows shared
+monitor delivered a 480-frame player in 34.52 ms median. It delivered silence for the 128-frame player while A Out
+independently received all 144,000 frames. The monitor observes the shared Windows mix earlier. The tap waits for
+playback packets to retire because ACX can replace a previously submitted packet. The two sources are selectable.
+
+Two shared players on A produced the expected stereo sum at B, including either player alone and silence after
+both stopped. Pause and end of stream now publish the last valid frames and notify readers promptly. When a tap
+clocks the graph by itself, the mixer uses packet events during playback and a local clock during silence. If a
+tap is the first of multiple inputs, a steady 128-frame graph clock keeps one player's start and stop from changing
+the pace of its siblings. Independent physical sources keep their clock compensation. On two cables, B remained
+audible across A's transitions. A second test compared every frame of the continuing B signal across six starts.
+All **864,000 coded stereo frames** reached the recorder without skips, repeats, changed samples or active underruns.
+A separate 30-second run with 128-frame playback delivered all 1,440,000 stereo frames, with 18.47 ms median
+and 20.98 ms p99 from player submission to receipt. Both drivers' loss counters stayed flat across A's start and stop.
+
+Exclusive playback passed all four float32/24-in-32 and render-first/capture-first combinations. Each compared
+24,000 tapped stereo frames. A held reader received a removal error when B was disabled. After re-enable a new
+reader opened on B before the old handle closed. The brokered reader received read-only memory and a wait-only
+event. Closing its broker connection revoked the view. A restricted interactive diagnostics handle could not
+open the tap on either cable. Live multi-player coverage used ordinary shared apps on a single Windows render pin.
 
 ### Running the probes
 
@@ -165,6 +197,17 @@ cargo build --release -p llcable-audio --example branch_probe
 # Returns failure on the affected dev VM when A Out receives the test signal and B receives silence.
 & .\target\release\examples\branch_probe.exe monitor A B 6 min
 & .\target\release\examples\branch_probe.exe cable-out A B 6 min
+foreach ($period in 'min','default') {
+    & .\target\release\examples\branch_probe.exe tap A B 6 $period
+    if ($LASTEXITCODE) { throw "Tap failed at $period" }
+    & .\target\release\examples\branch_probe.exe tap-mix A B 5 $period
+    if ($LASTEXITCODE) { throw "Two-player tap failed at $period" }
+    & .\target\release\examples\branch_probe.exe tap-pair A B 5 $period
+    if ($LASTEXITCODE) { throw "Two-cable mix failed at $period" }
+    & .\target\release\examples\branch_probe.exe tap-pair-coded A B 3 $period
+    if ($LASTEXITCODE) { throw "Continuing cable lost samples at $period" }
+}
+& .\target\release\nf-vmic-test.exe formats --tap
 foreach ($mode in 'dry','rnnoise','rnnoise','dry','dry','rnnoise') {
     & .\target\release\examples\branch_probe.exe $mode $capture $playback A B 6
     if ($LASTEXITCODE) { throw "Probe failed in $mode" }
@@ -204,7 +247,7 @@ Processing in the microphone's own hardware can still apply.
 
 ## The model (ours, for the owner and Astra)
 A routing graph evaluated block by block on the engine's real-time thread, in topological order:
-- **Sources:** a physical input (WASAPI capture), and later a cable's playback side (below: the render tap).
+- **Sources:** a recording endpoint, a cable's playback input through its render tap, or another Windows playback device's WASAPI monitor.
 - **Stages:** the filters we have (AEC, the noise models, the gate, a CLAP effect) and any later ones.
 - A split gives consumers a read-only view of the same samples in one pass. A branch that changes samples writes into
   preallocated scratch. The split needs no extra audio period. Measure processing time with all intended branches active.
@@ -243,10 +286,8 @@ others.
 
 ## Groundwork in the driver (TODO 19)
 - **One app ring per cable, a low-latency sink:** built in step 1 (per-cable state; one writer per cable).
-- **A render tap per cable (to design, not build yet):** what apps play into a cable's Speakers, offered to the engine
-  as a low-latency source through a read-only lock-free ring, as the app ring is in the other direction. Today the only
-  ways in are the driver's own loopback onto the cable's microphone and WASAPI loopback capture, which is slower. The
-  per-cable state leaves room for a second ring.
+- **A render tap per cable:** the driver publishes finalized playback frames into a separate bounded ring while an authorized
+  reader is attached. Existing saved mixer selections for LLCable playback use this source. Other playback devices use WASAPI loopback.
 - Each direct ring currently carries 48 kHz stereo float32 (`crates/nf-vmic/src/protocol.rs`). It can carry distinct
   left and right samples or the same mono sample on both channels. Surround would require a new ring layout.
 - **Mixing stays in user mode:** the driver only moves samples, which keeps it small and the mixer free to change.
@@ -263,6 +304,6 @@ others.
 
 ## Remaining work
 
-Surround cables, arbitrary per-channel mapping in the GUI, the direct render tap and optional delay compensation for
+Surround cables, arbitrary per-channel mapping in the GUI and optional delay compensation for
 merging paths with different processing delays remain open. Separately clocked Windows sources can already feed one mix.
 Long-duration clock-drift and acoustic tests on physical devices remain release checks.

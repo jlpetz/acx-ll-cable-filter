@@ -16,7 +16,11 @@ Select **Check Windows effects** on a cable to see which effects Windows reports
 
 For playback and recording in other applications, choose **LLCable-A In** and **LLCable-A Out** and leave the mixer stopped.
 
-Open **Mixer** and select the destination you want to hear. Connect a source, then select **Start audio**. To try this with two virtual cables, play a clip to **LLCable-A In**, connect **LLCable-A Out** to destination **LLCable-B Out**, and record **LLCable-B Out**. Use **Output effects** to add RNNoise to B. Use a physical microphone or a third virtual source to feed both A and B, leaving A dry. Each send can take the original source, its output after a particular stage, or the result of its whole rack. **Wiring** shows the selected point. Playback devices can also serve as destinations.
+Open **Mixer**, select **LLCable-B Out** as the destination, connect **LLCable-A In · render tap** and select **Start audio**. Play a clip into **LLCable-A In** and record **LLCable-B Out**. B hears the apps playing into A, even while a separate feed supplies **LLCable-A Out**. To hear what a recorder on A hears, choose **LLCable-A Out** as the source instead. **Output effects** adds processing to B. An empty rack forwards stereo unchanged.
+
+**Windows shared monitor** is an alternative for ordinary shared playback. It delivered default-period playback sooner on the dev box. Use **render tap** for small-period or exclusive players. [Measured playback-to-recorder latency](doc/todo/24-routing-graph.md#direct-per-cable-render-tap-2026-11-29)
+
+Each send can use the original source, the signal after a particular stage, or the result of its whole rack. **Wiring** shows the selected point. Playback devices can also serve as destinations.
 
 Source, send and destination racks accept ordered stages. AEC uses a selected reference, ducking lowers one signal in response to another, and a gate can close a branch independently of the denoiser. The stereo EQ has separate low, mid and high gains and works at the incoming packet size. RNNoise, Sonora suppression and the isolated CLAP voice host operate in mono on their own branches. An untouched stereo send preserves left and right.
 
@@ -67,7 +71,7 @@ For cable setup on a development machine, see the [driver guide](driver/README.m
 | Component | Use it for |
 | --- | --- |
 | `driver/` and `acx-ll-cable` | Install and manage independent cable instances. Normal WASAPI clients can use each cable directly. |
-| `llcable-sdk` | Discover cables and roles, read aggregate diagnostics, and attach a direct stereo writer to a selected cable. |
+| `llcable-sdk` | Discover cables and roles, read aggregate diagnostics, write directly to a cable’s recording outputs, or read its playback input with `RenderTap`. |
 | `llcable-routing` | Build mono/stereo packet graphs, split dry and processed signals, mix, pan and duck in a host of your choice. |
 | `llcable-audio` and `llcable-wasapi` | Run the graph against native Windows devices and per-cable rings. |
 | `llcable-effects` | Add native voice effects. Enable its `clap` feature for the isolated external voice-effect host. |

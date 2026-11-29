@@ -2,7 +2,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use llcable_sdk::{CableId, LIVE_CAPACITY, Writer, attach_live_to};
 use llcable_wasapi::sched::{Com, Mmcss, MmcssPriority};
 use llcable_wasapi::{Capture, Playback};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -121,6 +123,48 @@ pub struct Sent {
     pub frames: usize,
     pub period: usize,
     pub fill: usize,
+}
+
+// Opposite polarity on each channel to the playback codes. Any leakage between a cable's two paths is observable.
+pub const APP_FEED: [f32; 2] = [-0.375, 0.25];
+
+pub fn independent_feed(id: CableId) -> Result<Worker<()>, String> {
+    Worker::start(move |stop, ready| {
+        let feed = attach_live_to(id, LIVE_CAPACITY).map_err(|e| e.to_string())?;
+        let mut writer = Writer::new(feed.ring());
+        writer.produce(4096, |_| APP_FEED);
+        let _ = ready.send(Ok(()));
+        while !stop.load(Relaxed) {
+            if feed.finished() {
+                return Err("Independent source cable feed detached while its recording client was active.".into());
+            }
+            writer.produce(4096u64.saturating_sub(writer.fill()), |_| APP_FEED);
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    })
+}
+
+pub fn constant_player(id: String, sample: [f32; 2], open: fn(&str) -> Result<Playback, String>) -> Result<Worker<()>, String> {
+    Worker::start(move |stop, ready| {
+        let _com = Com::mta().map_err(|e| format!("COM: {e:#x}"))?;
+        let mut device = open(&id)?;
+        let block = vec![sample; device.capacity()];
+        device.write(&block[..(2 * device.period()).min(block.len())]).map_err(|e| e.to_string())?;
+        device.start().map_err(|e| e.to_string())?;
+        let _ = ready.send(Ok(()));
+        let mmcss = Mmcss::enter(MmcssPriority::Normal);
+        while !stop.load(Relaxed) {
+            if !wait(device.event())? {
+                return Err("Shared player stopped receiving events.".into());
+            }
+            let want = device.needed().map_err(|e| e.to_string())?;
+            device.write(&block[..want]).map_err(|e| e.to_string())?;
+        }
+        drop(mmcss);
+        device.stop();
+        Ok(())
+    })
 }
 
 pub fn play(id: String, marks: Marks, seconds: usize) -> Result<Worker<Sent>, String> {

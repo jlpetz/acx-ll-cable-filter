@@ -216,10 +216,11 @@ nf-vmic-test: the driver's app-fed capture ring (TODO 19, spike check 4). Run it
       across each resume, by at least the frames between; FAIL otherwise, or for any other stamp off the grid (in the
       first run, or after the driver's first packet since a Start: listed with its offset); INCONCLUSIVE when a resume's
       step couldn't be compared, or the grid couldn't be found from the first run's notifications (too few packets).
-  nf-vmic-test formats [--path PATH] [--mic low-latency|call]
+  nf-vmic-test formats [--path PATH] [--mic low-latency|call] [--tap]
       On an idle cable, start one exclusive endpoint, try the opposite format on its peer, and retry in the matching
       format with the first stream still running. Run both open orders and both formats. Compare the received stereo
-      frames to the known float or PCM words, including the 24-in-32 padding and clipping limits.
+      frames to the known float or PCM words, including the 24-in-32 padding and clipping limits. With --tap also
+      compare every frame from the independent playback tap to the same clip.
   nf-vmic-test communications [--path PATH] [--mic low-latency|call] [--helper none|before|after]
       Feed a known stereo signal into the app ring. Record through Windows' shared 48 kHz 16-bit mono Communications
       conversion, check both channels in the downmix and time publication to receipt. Optionally open a small-period RAW helper.

@@ -516,11 +516,23 @@ protected:
     __drv_maxIRQL(DISPATCH_LEVEL)
     VOID BeginRunClock() override;
 
-    // On the first Run of an event-driven render pin, establish the clock and publish the pre-roll in one DPC.
-    KDPC                m_FirstRunDpc;
-    KEVENT              m_FirstRunDone;
+    // The first Run and a tapped Pause publish from DISPATCH_LEVEL without a passive spin-lock acquisition.
+    KDPC                m_TransitionDpc;
+    KEVENT              m_TransitionDone;
     BOOLEAN             m_FirstRunPending = FALSE;
-    static KDEFERRED_ROUTINE FirstRunDpc;
+    static KDEFERRED_ROUTINE TransitionDpc;
+
+    BOOLEAN m_TapRunning = FALSE; // under the cable's loopback lock
+    BOOLEAN m_TapAtEos = FALSE;   // this prepared stream retired its final valid frame
+    BOOLEAN m_TapProtected = FALSE;
+    ULONGLONG m_TapResumePacket = 0; // previously protected DMA slots must retire before export resumes
+    ULONGLONG m_TapFrame = 0; // next frame on this stream (including a partially played packet at Pause)
+    ULONG TapFormat();
+    VOID TapSetFormat();
+    VOID TapRetire(ULONGLONG Packet, ULONG Frames, BOOLEAN AtPause);
+    VOID TapIdle();
+    VOID TapPauseLocked();
+    __declspec(noinline) VOID TapSetProtection(BOOLEAN Protected);
 
     // noise-filter (TODO 19): the render half of the loopback pair.
     ULONGLONG           m_LbNextPacket;     // the next render packet to copy into the ring (on m_CurrentPacket's count)

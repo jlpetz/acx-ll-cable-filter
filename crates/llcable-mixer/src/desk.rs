@@ -83,7 +83,7 @@ fn slider(cx: &ViewContext<Mixer>, label: String, value: i16, min: i16, max: i16
 }
 fn input_level<'a>(app: &'a Mixer, id: &str) -> Option<&'a Level> {
     app.channels.inputs.iter().position(|s| s == id).and_then(|i| app.status.as_ref()?.inputs.get(i)).or_else(|| {
-        let owner = app.inventory.as_ref()?.sources.iter().find(|s| s.id == id && !id.starts_with("loopback:"))?.owner?;
+        let owner = app.inventory.as_ref()?.sources.iter().find(|s| s.id == id && s.playback().is_none())?.owner?;
         output_level(app, &owner.to_string())
     })
 }
@@ -428,12 +428,6 @@ fn source(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, c: &Destination
         body.push(caption(format!("Connecting this source to {name} would create a feedback loop.")));
     }
     if let Some(send) = send {
-        if s.owner.is_some() && s.id.starts_with("loopback:") {
-            body.push(caption(
-                "If this monitor is silent with low-latency playback, select the cable’s Out as the source when the cable has no direct feed. \
-                 Otherwise, choose the default shared playback period in the sending app.",
-            ));
-        }
         let shared = app.settings.source_effects.get(&s.id).map(Vec::as_slice).unwrap_or_default();
         let key = s.id.clone();
         let scope = Scope::Source(s.id.clone());
@@ -711,13 +705,9 @@ pub fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         if running {
             actions.push(button(cx, "Stop audio", false, !app.busy, || Msg::Stop));
         }
-        let needs_feed = app
-            .inventory
-            .iter()
-            .flat_map(|inv| &inv.outputs)
-            .any(|o| o.cable.is_some() && app.settings.mixes.get(&o.id).is_some_and(|m| !m.sends.is_empty()));
-        if needs_feed && !app.elevated && !llcable_control::authorized() {
-            actions.push(button(cx, "Authorize direct feed…", false, !app.granting && !app.busy, || Msg::Authorize));
+        let cable_audio = app.inventory.as_ref().is_some_and(|inv| inv.needs_cable_audio(&app.settings));
+        if cable_audio && !app.elevated && !llcable_control::authorized() {
+            actions.push(button(cx, "Authorize cable audio…", false, !app.granting && !app.busy, || Msg::Authorize));
         }
         if app.page != Page::Cables {
             actions.push(button(cx, "Refresh devices", false, !app.refreshing, || Msg::Refresh));

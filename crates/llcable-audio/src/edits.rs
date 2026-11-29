@@ -13,7 +13,7 @@ use super::outputs::{Destination, Output, Plan};
 pub(super) struct StreamFormat {
     pub max_frames: usize,
     pub period: usize,
-    pub origins: Vec<Option<String>>,
+    pub origins: Vec<Option<super::inputs::Signal>>,
 }
 
 struct Edit {

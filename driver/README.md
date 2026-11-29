@@ -262,6 +262,14 @@ one-packet fill, so it follows the client's period. The second is the loopback's
 behind the render) and compares with another cable's `--cable-only` figure (VB-CABLE's: 50-62 ms on the same VM); a client
 gets each packet about a packet plus its wake after its first frame's device time (10.4 ms at a 10 ms period).
 
+An SDK client can open `llcable_sdk::RenderTap::open(cable_id)` to read what Windows plays into that cable's In endpoint.
+It works alongside the cable's direct recording feed. Windows can mix multiple shared players on one render pin. Two
+independently running render pins report a conflict, and protected playback is withheld. The tap returns stereo float32
+from native float32 or 24-in-32 packets. One authorized reader per cable gets a waitable event and an 8,192-frame rolling
+history. The SDK reports exact unread frames overwritten by the driver. A graph can split that reader into many routes.
+Opening the tap requires the same driver access as feeding audio. The session broker exposes a read-only mapping and a
+wait-only event. Aggregate diagnostic access cannot open either audio path. A standalone cable performs no tap copies.
+
 The app feed (spike check 4): each cable's control device, `\\.\AcxLlCable_<id>`, takes an app's ring of 48 kHz float32
 stereo frames (page-aligned, 1,024 to 262,144 frames) in one pending METHOD_OUT_DIRECT IOCTL; while one is attached, the microphone endpoint
 plays it instead of the loopback, frame for frame. The request ends with ERROR_OPERATION_ABORTED (a cancel, the issuing thread

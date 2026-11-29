@@ -298,4 +298,20 @@ fn apply_wiring_edits_on_installed_cables() {
         println!("{apply} · {status} · A/B (attaches, detaches, attached) = {actual:?}");
         assert_eq!(actual, expected);
     }
+    // Replace the ordinary recording source with the cable's playback input. The mere presence of an output
+    // writer can't distinguish an actual driver tap from the older silent WASAPI monitor.
+    let a = inventory.cables.iter().find(|c| c.label == "A").unwrap().id;
+    let tap = inventory.sources.iter().find(|s| s.owner == Some(a) && s.id.starts_with("loopback:")).unwrap();
+    click(&mut panel, &format!("Disconnect {} {}", source.label, cables[0].0));
+    click(&mut panel, &format!("Connect {} {}", tap.label, cables[1].0));
+    click(&mut panel, "Start audio");
+    wait(&mut panel, "Audio running", &|p| nodes(p).any(|id| text_property(p, id, PropertyId::TextBlockText) == Some("Audio running")));
+    assert_eq!(state().map(|s| s.2), [false, true]);
+    assert_eq!(
+        nf_vmic::tap::RenderTap::open(a).err().and_then(|e| e.raw_os_error()),
+        Some(windows::Win32::Foundation::ERROR_BUSY.0 as i32)
+    );
+    click(&mut panel, "Stop audio");
+    wait(&mut panel, "Audio stopped", &|p| nodes(p).any(|id| text_property(p, id, PropertyId::TextBlockText) == Some("Audio stopped")));
+    assert!(nf_vmic::tap::RenderTap::open(a).is_ok());
 }

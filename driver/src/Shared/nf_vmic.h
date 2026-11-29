@@ -352,6 +352,36 @@ update or a re-add starts them at zero; times in 100 ns units):
 #define NF_VMIC_IOCTL_STATS             CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 // Passive control panels. No process identifiers, individual stream records, sample data or handles.
 #define NF_VMIC_IOCTL_DIAGNOSTICS       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
+// Read the played stereo frames on this cable. Independent of the capture feed. One pending request per cable,
+// cancelled and removed like ATTACH. A broker can share the output section read-only and the event for SYNCHRONIZE.
+#define NF_VMIC_IOCTL_TAP               CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_OUT_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define NF_VMIC_TAP_VERSION             1u
+#define NF_VMIC_TAP_FRAMES              8192u
+#define NF_VMIC_TAP_ATTACHED            1u
+#define NF_VMIC_TAP_RUNNING             2u
+#define NF_VMIC_TAP_CONFLICT            4u // multiple independent render pins running
+#define NF_VMIC_TAP_PROTECTED           8u
+#define NF_VMIC_TAP_FLOAT32             1u
+#define NF_VMIC_TAP_PCM24               2u // signed, left-aligned in 32 bits
+typedef struct _NF_VMIC_TAP_IN {
+    UINT32 Magic, Version, Bytes, Reserved;
+    UINT64 EventHandle; // caller-owned auto-reset event, EVENT_MODIFY_STATE
+} NF_VMIC_TAP_IN;
+typedef struct _NF_VMIC_TAP_HEADER {
+    UINT32 Magic, Version;
+    UINT32 Sequence, State, SampleFormat, PacketFrames;
+    UINT64 WriteFrame, ValidFrom;
+    UINT64 Reserved[3];
+} NF_VMIC_TAP_HEADER;
+C_ASSERT(sizeof(NF_VMIC_TAP_IN) == 24);
+C_ASSERT(sizeof(NF_VMIC_TAP_HEADER) == 64);
+C_ASSERT(FIELD_OFFSET(NF_VMIC_TAP_HEADER, WriteFrame) == 24);
+#define NF_VMIC_TAP_BYTES (64u + 8u * NF_VMIC_TAP_FRAMES)
+// Output only, one page-aligned MDL. After the header: 8192 stereo frames in the announced format, 48 kHz.
+// Acquire Sequence, snapshot fields and copy frames, acquire-fence and recheck Sequence. Only an unchanged even
+// sequence is valid. Absolute positions start at zero; [ValidFrom, WriteFrame) has not been overwritten. An event
+// signals new data or a changed state; multiple signals coalesce. At Pause or after the final valid frame of an explicit
+// EOS, RUNNING clears. Drain [ValidFrom, WriteFrame) even on that last notification; its samples remain readable.
 #define NF_VMIC_DIAGNOSTICS_V1_BYTES    40u
 #define NF_VMIC_DIAGNOSTICS_VERSION     2u
 typedef struct _NF_VMIC_DIAGNOSTICS {

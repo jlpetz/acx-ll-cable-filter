@@ -93,7 +93,7 @@ impl<'a> Comparison<'a> {
 }
 
 pub(super) fn run(args: &[String]) -> Result<Verdict, String> {
-    let opts = Opts::parse(args, &["--path", "--mic"], &[])?;
+    let opts = Opts::parse(args, &["--path", "--mic"], &["--tap"])?;
     let target = Target::of(&opts)?;
     let _com = Com::mta()?;
     let listed = sessions::cable_endpoints().map_err(|e| e.to_string())?;
@@ -112,7 +112,7 @@ pub(super) fn run(args: &[String]) -> Result<Verdict, String> {
         let clip = Clip::new(format)?;
         for first in [Direction::Capture, Direction::Render] {
             println!("\n{}, {first:?} first", format.name());
-            match case(&render, &capture, &driver, format, first, &clip) {
+            match case(&render, &capture, &driver, format, first, &clip, opts.flag("--tap").then_some(target.id)) {
                 Ok(()) => passed += 1,
                 Err(e) => eprintln!("FAIL: {e}"),
             }
@@ -135,7 +135,7 @@ fn probe(device: &wasapi::Device, dir: Direction, format: Format) -> Result<Resu
 }
 
 fn case(
-    render: &wasapi::Device, capture: &wasapi::Device, driver: &Device, format: Format, first: Direction, clip: &Clip,
+    render: &wasapi::Device, capture: &wasapi::Device, driver: &Device, format: Format, first: Direction, clip: &Clip, tap: Option<CableId>,
 ) -> Result<(), String> {
     let second = if first == Direction::Capture { Direction::Render } else { Direction::Capture };
     let device = |dir| if dir == Direction::Render { render } else { capture };
@@ -173,11 +173,14 @@ fn case(
         let player = start_render(first_open)?;
         (player, start_capture(retry()?)?)
     };
-    stream(&mut player, &mut recorder, clip, format)
+    stream(&mut player, &mut recorder, clip, format, tap)
 }
 
-fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Format) -> Result<(), String> {
+fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Format, tap: Option<CableId>) -> Result<(), String> {
     let mut check = Comparison::new(&clip.expected, format == Format::Pcm24);
+    let mut tap = tap.map(nf_vmic::tap::RenderTap::open).transpose().map_err(|e| format!("render tap: {e}"))?;
+    let mut tap_check = Comparison::new(&clip.expected, false);
+    let mut tap_buffer = [[0.; 2]; 512];
     let mut sent = 0usize;
     let handles = [recorder.event.as_handle(), player.event.as_handle()];
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -215,6 +218,20 @@ fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Form
         } else if wake != WAIT_TIMEOUT {
             return Err(format!("waiting for capture/render events failed: {wake:?}"));
         }
+        if let Some(tap) = &mut tap {
+            while let Some(packet) = tap.read(&mut tap_buffer).map_err(|e| e.to_string())? {
+                if packet.lost_frames != 0 {
+                    return Err(format!("{} render tap frames lost", packet.lost_frames));
+                }
+                for frame in &tap_buffer[..packet.frames] {
+                    let words = frame.map(|x| match format {
+                        Format::Float => x.to_le_bytes(),
+                        Format::Pcm24 => (((x * 8_388_608.) as i32) << 8).to_le_bytes(),
+                    });
+                    tap_check.observe(words.as_flattened().try_into().unwrap());
+                }
+            }
+        }
     }
     player.opened.client.stop_stream().map_err(werr)?;
     recorder.stop();
@@ -224,6 +241,12 @@ fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Form
                             {:?}; {} nonzero PCM padding bytes",
             check.compared, check.leading, check.trailing, check.first_error, check.bad_padding
         ));
+    }
+    if tap.is_some() {
+        if !tap_check.passed() {
+            return Err(format!("render tap compared {}/{FRAMES} frames, first error {:?}", tap_check.compared, tap_check.first_error));
+        }
+        println!("PASS {FRAMES} consecutive stereo frames and both silent edges through the render tap");
     }
     println!(
         "PASS {FRAMES} bit-exact consecutive stereo frames; {} leading and {} trailing silent frames{}",

@@ -1,4 +1,4 @@
-//! Elevated side. Its entire input after authentication is START or STOP; its only transfer is an anonymous ring into the
+//! Elevated side. Feed and tap operations transfer only anonymous sections and a wait-only tap event to the
 //! kernel-identified parent process. No command can supply a path, a handle, a capacity or a duplication target.
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx, SECURITY_ANONYMOUS,
-    SECURITY_SQOS_PRESENT,
+    SECURITY_SQOS_PRESENT, SYNCHRONIZE,
 };
 use windows::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE};
 use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, PIPE_NOWAIT, PIPE_READMODE_BYTE, SetNamedPipeHandleState};
@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{
 use windows::core::PWSTR;
 
 use super::*;
+use crate::tap::TapAttachment;
 
 pub(super) const FLAG: &str = "--vmic-broker";
 
@@ -135,22 +136,31 @@ fn start_feed(parent: &OwnedHandle, active: &mut BTreeMap<CableId, Attachment>, 
     }
     let (ring, section) = RingMemory::shared(LIVE_CAPACITY)?;
     let attachment = Device::open_path(&protocol::control_path(&id))?.attach_live(ring).map_err(|e| e.error)?;
-    let mut remote = HANDLE::default();
-    // SAFETY: fresh anonymous pagefile section only; verified, live recipient. Limit access to the two view rights and disallow inheritance.
-    unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            *section,
-            raw(parent),
-            &mut remote,
-            FILE_MAP_READ.0 | FILE_MAP_WRITE.0,
-            false,
-            Default::default(),
-        )
-    }
-    .map_err(io_error)?;
+    let remote = duplicate(parent, *section, FILE_MAP_READ.0 | FILE_MAP_WRITE.0)?;
     active.insert(id, attachment);
+    Ok(remote)
+}
+
+fn duplicate(parent: &OwnedHandle, local: HANDLE, access: u32) -> io::Result<u64> {
+    let mut remote = HANDLE::default();
+    // SAFETY: our own valid section/event only; verified live recipient, explicit minimum rights, non-inheritable.
+    unsafe { DuplicateHandle(GetCurrentProcess(), local, raw(parent), &mut remote, access, false, Default::default()) }
+        .map_err(io_error)?;
     Ok(remote.0 as usize as u64)
+}
+
+fn start_tap(parent: &OwnedHandle, taps: &mut BTreeMap<CableId, TapAttachment>, id: CableId) -> io::Result<u64> {
+    if taps.get(&id).is_some_and(TapAttachment::finished) {
+        taps.remove(&id);
+    }
+    if taps.contains_key(&id) {
+        return Err(io::Error::from_raw_os_error(ERROR_BUSY.0 as i32));
+    }
+    let device = Device::open_path(&protocol::control_path(&id))?;
+    let (tap, section) = TapAttachment::attach(device)?;
+    let remote = duplicate(parent, *section, FILE_MAP_READ.0)?;
+    taps.insert(id, tap);
+    Ok(remote)
 }
 
 pub(super) fn serve(pid: u32, nonce: &str) -> io::Result<()> {
@@ -167,11 +177,13 @@ pub(super) fn serve(pid: u32, nonce: &str) -> io::Result<()> {
     };
     reply(&mut pipe, Ok(0))?;
     let mut active = BTreeMap::new();
+    let mut taps = BTreeMap::new();
     let mut checked = Instant::now();
     while alive(&parent) {
         if checked.elapsed() >= Duration::from_millis(200) {
             check_sessions(session)?;
             active.retain(|_, a: &mut Attachment| !a.finished());
+            taps.retain(|_, a: &mut TapAttachment| !a.finished());
             checked = Instant::now();
         }
         let pending = match available(&pipe) {
@@ -186,14 +198,17 @@ pub(super) fn serve(pid: u32, nonce: &str) -> io::Result<()> {
         let mut command = [0; 17];
         pipe.read_exact(&mut command)?;
         let id = CableId(u128::from_le_bytes(command[1..].try_into().unwrap()));
+        if matches!(command[0], START | TAP_START | TAP_EVENT)
+            && let Err(e) = check_sessions(session)
+        {
+            // Revoke both directions before replying. No previous cable remains accessible after the grant expires.
+            drop(taps);
+            drop(active);
+            reply(&mut pipe, Err(e))?;
+            return Ok(());
+        }
         let result = match command[0] {
             START => {
-                if let Err(e) = check_sessions(session) {
-                    // Revoke the whole approved session. Even the reply cannot leave a previous cable feeding.
-                    drop(active);
-                    reply(&mut pipe, Err(e))?;
-                    return Ok(());
-                }
                 // A newly enabled/re-added cable can arrive before the next sweep.
                 if active.get(&id).is_some_and(Attachment::finished) {
                     active.remove(&id);
@@ -204,6 +219,15 @@ pub(super) fn serve(pid: u32, nonce: &str) -> io::Result<()> {
                 Some(attachment) => attachment.detach().map(|_| 0),
                 None => Ok(0),
             },
+            TAP_START => start_tap(&parent, &mut taps, id),
+            TAP_EVENT => taps
+                .get(&id)
+                .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32))
+                .and_then(|tap| duplicate(&parent, tap.wake(), SYNCHRONIZE.0)),
+            TAP_STOP => {
+                taps.remove(&id);
+                Ok(0)
+            }
             _ => Err(io::Error::from_raw_os_error(ERROR_INVALID_DATA.0 as i32)),
         };
         reply(&mut pipe, result)?;

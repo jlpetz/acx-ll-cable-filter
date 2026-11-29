@@ -1,5 +1,8 @@
 //! The Windows cable SDK. Discovery and diagnostics are passive and never start an audio stream.
 //! For regular playback or recording use a port's current WASAPI endpoint ID. Persist cable identity and role.
+//! [`RenderTap::open`] observes what plays into a cable even while [`attach_live_to`] feeds different audio to that cable's
+//! recording clients. Both use the app's approved broker when running without administrative access. Wait on [`RenderTap::event`],
+//! then drain [`RenderTap::read`] into a reusable stereo buffer. Keep the tap and its pending I/O on its opening thread.
 use std::io;
 
 pub use nf_vmic::broker::{LIVE_CAPACITY, LiveFeed, attach_live_to, authorize, authorized};
@@ -7,6 +10,7 @@ pub use nf_vmic::cables::EndpointKind;
 pub use nf_vmic::identity::{CableId, Label};
 pub use nf_vmic::memory::Writer;
 pub use nf_vmic::protocol::Diagnostics;
+pub use nf_vmic::tap::{RENDER_TAP_CAPACITY, RenderTap, TapPacket};
 
 /// Driver-facing types for native hosts that need topology or per-packet state beyond [`cables`] and [`diagnostics`].
 pub mod driver {

@@ -49,12 +49,12 @@ pub(crate) fn io_error(e: windows::core::Error) -> io::Error {
     }
 }
 
-fn win32(e: &windows::core::Error) -> Option<WIN32_ERROR> {
+pub(crate) fn win32(e: &windows::core::Error) -> Option<WIN32_ERROR> {
     WIN32_ERROR::from_error(e)
 }
 
 /// A manual-reset event for one OVERLAPPED, closed on drop.
-fn new_event() -> io::Result<Owned<HANDLE>> {
+pub(crate) fn new_event() -> io::Result<Owned<HANDLE>> {
     // SAFETY: an unnamed manual-reset event, not signalled, default security.
     let h = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(io_error)?;
     // SAFETY: a valid handle that nothing else owns; Owned closes it once.
@@ -63,7 +63,7 @@ fn new_event() -> io::Result<Owned<HANDLE>> {
 
 /// Whether `event` (an OVERLAPPED's, manual-reset) is set: the I/O manager sets it when the request completes, after it has
 /// written the OVERLAPPED, and nothing resets it.
-fn is_set(event: &Owned<HANDLE>) -> bool {
+pub(crate) fn is_set(event: &Owned<HANDLE>) -> bool {
     // SAFETY: our event handle; a zero timeout only tests it.
     (unsafe { WaitForSingleObject(**event, 0) }) == WAIT_OBJECT_0
 }
@@ -76,6 +76,10 @@ pub struct Device {
 }
 
 impl Device {
+    pub(crate) fn handle(&self) -> HANDLE {
+        **self.handle
+    }
+
     /// Opens the control device at `path`, read and write. `ERROR_FILE_NOT_FOUND`: there is no such control device (no cable
     /// has that identity, or its device is disabled, removed or being updated, or the driver running isn't the per-cable one);
     /// `ERROR_ACCESS_DENIED`: full access requires SYSTEM or Administrators. A signed-in user can call [`Self::diagnostics`].
@@ -420,6 +424,8 @@ mod tests {
             // Deliberately omit both the valid header and the ring. Should authorization ever regress, this cannot install a feed.
             let attach = reader.read_reply::<u32>(IOCTL_ATTACH);
             assert_eq!(attach.err().and_then(|e| e.raw_os_error()), denied, "{label}: attachment IOCTL");
+            let tap = reader.read_reply::<u32>(crate::protocol::IOCTL_TAP);
+            assert_eq!(tap.err().and_then(|e| e.raw_os_error()), denied, "{label}: render tap IOCTL on a diagnostics handle");
             let engineering = reader.stats().err();
             assert_eq!(engineering.as_ref().and_then(io::Error::raw_os_error), denied, "{label}: engineering STATS error {engineering:?}");
             let old = reader.read_reply::<Stats>(0x0022_6004).err();

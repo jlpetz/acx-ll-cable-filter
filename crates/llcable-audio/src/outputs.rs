@@ -5,13 +5,14 @@ use std::sync::Arc;
 use llcable_routing::Router;
 
 use super::edits::StreamFormat;
+use super::inputs::{Device, Signal};
 use super::playback::External;
 use super::{CableId, Meter, RouteConfig, inputs, sinks};
 
 #[derive(Clone)]
 enum Endpoint {
     Cable(Arc<sinks::Control>),
-    Playback { selector: String, id: String, origin: String },
+    Playback { selector: String, id: String, origin: Signal },
 }
 
 #[derive(Clone)]
@@ -32,9 +33,9 @@ impl Destination {
         matches!(&self.endpoint, Endpoint::Playback { selector: known, .. } if known.eq_ignore_ascii_case(selector))
     }
 
-    fn identity(&self) -> String {
+    fn identity(&self) -> Signal {
         match &self.endpoint {
-            Endpoint::Cable(control) => control.id.to_string(),
+            Endpoint::Cable(control) => Signal::CableOut(control.id),
             Endpoint::Playback { origin, .. } => origin.clone(),
         }
     }
@@ -47,7 +48,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub fn prepare(config: &RouteConfig, current: &[Destination], origins: &[Option<String>], paused: &[CableId]) -> Result<Self, String> {
+    pub fn prepare(config: &RouteConfig, current: &[Destination], origins: &[Option<Signal>], paused: &[CableId]) -> Result<Self, String> {
         if config.cables.len() != config.output_buses.len() || config.cables.is_empty() && config.playback.is_empty() {
             return Err("Select at least one destination. Each direct cable needs one output bus.".into());
         }
@@ -72,7 +73,8 @@ impl Plan {
                 retained.push((old, destinations.len()));
                 destinations.push(current[old].clone());
             } else {
-                let (id, origin) = resolved.next().expect("each new playback selector was resolved");
+                let (device, origin) = resolved.next().expect("each new playback selector was resolved");
+                let Device::Wasapi(id) = device else { return Err("A render tap is an input.".into()) };
                 // A different spelling or selector for an already-open Windows endpoint must reuse that worker.
                 let found = current.iter().enumerate().find_map(|(index, d)| match &d.endpoint {
                     Endpoint::Playback { id: previous, origin, .. } if previous.eq_ignore_ascii_case(&id) => Some((index, d, origin)),
@@ -194,7 +196,7 @@ mod tests {
     #[test]
     fn live_validation_rejects_a_new_feedback_loop_and_duplicate_destination_before_opening() {
         let (a, b) = (CableId(1), CableId(2));
-        let origins = [Some(b.to_string())];
+        let origins = [Some(Signal::CableOut(b))];
         let current = Plan::prepare(&route(&[a]), &[], &origins, &[]).unwrap().destinations;
         assert!(matches!(Plan::prepare(&route(&[a, b]), &current, &origins, &[]), Err(e) if e.contains("Feedback loop")));
         assert!(matches!(Plan::prepare(&route(&[a, a]), &current, &origins, &[]), Err(e) if e.contains("already selected")));
@@ -205,7 +207,7 @@ mod tests {
     #[test]
     fn moving_external_playback_keeps_its_independent_clock_and_meter_slots() {
         let speaker = |s: &str| Destination {
-            endpoint: Endpoint::Playback { selector: s.into(), id: s.into(), origin: s.into() },
+            endpoint: Endpoint::Playback { selector: s.into(), id: s.into(), origin: Signal::Windows(s.into()) },
             meter: Arc::default(),
         };
         let current = vec![speaker("headphones"), speaker("monitor")];

@@ -47,6 +47,7 @@ pub(super) struct Follower {
     limit: usize,
     period: usize,
     primed: bool,
+    waited: bool,
     drift: Drift,
     pub lost: u64,
 }
@@ -54,7 +55,7 @@ pub(super) struct Follower {
 impl Follower {
     pub fn new(max_frames: usize, period: usize) -> Self {
         let limit = 4 * (max_frames + period);
-        Self { queue: VecDeque::with_capacity(limit), limit, period, primed: false, drift: Drift::default(), lost: 0 }
+        Self { queue: VecDeque::with_capacity(limit), limit, period, primed: false, waited: false, drift: Drift::default(), lost: 0 }
     }
 
     pub fn push(&mut self, packet: &[Frame]) {
@@ -67,6 +68,61 @@ impl Follower {
         }
     }
 
+    /// A tap can acquire a different playback period after its route is already running. Capacity was reserved at open.
+    pub fn set_period(&mut self, period: usize) {
+        self.period = period;
+    }
+
+    // A stopped render tap has no more packets. Deliver its tail (even a sub-period clip), then digital silence
+    // to the other running sources without counting the intentionally silent interval as clock loss.
+    pub fn render_idle(&mut self, out: &mut [Frame]) {
+        let tail = self.queue.len().min(out.len());
+        for f in &mut out[..tail] {
+            *f = self.queue.pop_front().unwrap();
+        }
+        out[tail..].fill([0.; 2]);
+        if self.queue.is_empty() {
+            self.primed = false;
+            self.waited = false;
+            self.drift = Drift::default();
+        }
+    }
+
+    /// These taps and the graph's timer advance at 48 kHz on the same QPC. Leave one graph quantum of headroom
+    /// on first data, then copy every frame. A new player on another cable cannot change this consumer's cadence.
+    pub fn render_synced(&mut self, out: &mut [Frame]) {
+        if !self.primed {
+            if self.queue.len() < out.len() {
+                out.fill([0.; 2]);
+                return;
+            }
+            if !self.waited {
+                self.waited = true;
+                out.fill([0.; 2]);
+                return;
+            }
+            self.primed = true;
+        }
+        if self.queue.len() < out.len() {
+            self.short(out);
+        } else {
+            for f in out {
+                *f = self.queue.pop_front().unwrap();
+            }
+        }
+    }
+
+    fn short(&mut self, out: &mut [Frame]) {
+        let available = self.queue.len();
+        self.lost += (out.len() - available) as u64;
+        for f in &mut out[..available] {
+            *f = self.queue.pop_front().unwrap();
+        }
+        out[available..].fill([0.; 2]);
+        self.primed = false;
+        self.waited = false;
+    }
+
     pub fn render(&mut self, out: &mut [Frame]) {
         let n = out.len();
         let block = n.max(self.period);
@@ -77,12 +133,7 @@ impl Follower {
         }
         let available = self.queue.len();
         if available < n {
-            for frame in &mut out[..available] {
-                *frame = self.queue.pop_front().unwrap();
-            }
-            out[available..].fill([0.; 2]);
-            self.lost += (n - available) as u64;
-            self.primed = false;
+            self.short(out);
             return;
         }
         let adjust = self.drift.correction(available, n + 3 * block / 4, n + 2 * block, n);
@@ -133,6 +184,78 @@ mod tests {
         input.render(&mut out);
         assert_eq!(out, [[0.; 2]; 8]);
         assert_eq!(input.lost, 8);
+    }
+
+    #[test]
+    fn an_idle_render_tap_drains_its_last_short_packet_and_keeps_the_other_sources_running() {
+        let mut tap = Follower::new(480, 128);
+        let mut out = [[1.; 2]; 128];
+        tap.push(&[[0.3, -0.5]; 49]);
+        tap.render_idle(&mut out);
+        assert_eq!(out[..49], [[0.3, -0.5]; 49]);
+        assert_eq!(out[49..], [[0.; 2]; 79]);
+        tap.render_idle(&mut out);
+        assert_eq!(out, [[0.; 2]; 128]);
+        assert_eq!(tap.lost, 0);
+    }
+
+    #[test]
+    fn a_follower_starting_at_480_after_an_idle_open_preserves_each_frame_on_the_128_frame_master_clock() {
+        let mut tap = Follower::new(480, 128);
+        tap.set_period(480);
+        let mut expected = 1u32;
+        let mut next = 1u32;
+        let mut out = [[0.; 2]; 128];
+        for tick in (0..48_000).step_by(128) {
+            while next as usize <= tick + 128 {
+                let packet: [Frame; 480] = std::array::from_fn(|i| [(next + i as u32) as f32; 2]);
+                next += 480;
+                tap.push(&packet);
+            }
+            tap.render(&mut out);
+            for frame in out {
+                if expected == 1 && frame == [0.; 2] {
+                    continue;
+                }
+                assert_eq!(frame, [expected as f32; 2]);
+                expected += 1;
+            }
+        }
+        assert_eq!(tap.lost, 0);
+        assert!(expected > 46_000);
+    }
+
+    #[test]
+    fn mixed_cable_taps_share_one_clock_through_all_packet_phases_and_master_stops() {
+        for period in [96, 128, 160, 480] {
+            for phase in (0..period).step_by(16) {
+                let mut input = Follower::new(480, 128);
+                let (mut next_wake, mut written, mut read) = (phase, 0usize, 0usize);
+                let mut out = [[0.; 2]; 128];
+                for tick in (0..9_600).step_by(128) {
+                    while next_wake <= tick && written < 4800 {
+                        let packet: [Frame; 480] = std::array::from_fn(|i| [(1 + written + i) as f32; 2]);
+                        input.push(&packet[..period]);
+                        next_wake += period;
+                        written += period;
+                    }
+                    if written >= 4800 {
+                        input.render_idle(&mut out);
+                    } else {
+                        input.render_synced(&mut out);
+                    }
+                    for frame in out {
+                        if frame == [0.; 2] && (read == 0 || read == written && written >= 4800) {
+                            continue;
+                        }
+                        read += 1;
+                        assert_eq!(frame, [read as f32; 2], "period {period}, phase {phase}");
+                    }
+                }
+                assert_eq!(read, written);
+                assert_eq!(input.lost, 0);
+            }
+        }
     }
 
     #[test]

@@ -213,7 +213,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ---
 
 ### 19. [driver] Our own virtual mic
-**Priority**: High | **Status**: all installed cables are discoverable. A and B run independently with two outputs each. Both GUIs can select a direct target and v2 can feed several. Setup: `driver/README.md`.
+**Priority**: High | **Status**: all installed cables are discoverable. A and B run independently with two outputs each. Both GUIs can select a direct target and v2 can feed several. The SDK and mixer can tap a cable’s playback independently of its recording feed (TODO 24). Setup: `driver/README.md`.
 - Owner's criteria: latency and quality at least VB-CABLE's; controllable from inside the app; open source others can reuse.
 - Microsoft documents attestation for testing and HLK/WHCP for retail Windows Update. Confirm the production signing path before public release (TODO 23). The dev VM uses test signing.
 - Based on Microsoft's ACX AudioCodec sample and low-latency-audio. The driver-base notes cover the source licenses and toolchain. The owner has the Microsoft report draft in TODO 22.
@@ -262,7 +262,6 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - The graph runs shared stages once and splits, sums, balances and ducks native packets. Consecutive compatible speech stages share a 480-frame buffer. Direct branches keep the source clock. Independent WASAPI sinks have their own bounded queue.
 - The owner chose mono and stereo for the first routing implementation. Preserve left and right on stereo routes. Surround is a later feature.
 - The cables use the same QPC time base. A split can write each ring in one pass. Each reader keeps its own packet timing and headroom. External clocks need drift control and heavy stages get a worker with a deadline.
-- Driver groundwork: a stereo ring per cable (TODO 19, step 1), a render tap per cable (to design), mixing in user mode.
-- On the VM, default-period playback into A reached B through the Windows playback monitor in 34–36 ms median. A 128-frame player disappeared from that monitor. With no direct feed into A, using A Out as the mixer source delivered all 864,000 frames to B bit-exactly in 16–19 ms median.
-**Next**: design the per-cable render tap against both player periods with an independent app feed active. Validate sustained multi-device clock behavior on hardware and evaluate latency alignment for mixes.
+- Each cable now exposes its playback input through a render tap. The mixer routed shared 128- and 480-frame players into B bit-exactly while A Out carried an independent feed. Two shared apps playing into A were mixed correctly as each started and stopped. The detail file compares delivery against WASAPI.
+**Next**: validate sustained multi-device clock behavior on hardware and evaluate latency alignment for mixes.
 **Detail**: `doc/todo/24-routing-graph.md`

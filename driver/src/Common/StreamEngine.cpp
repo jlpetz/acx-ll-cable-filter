@@ -32,6 +32,7 @@ Environment:
 #include <mmreg.h>
 #include "streamengine.h"
 #include "AppRing.h"
+#include "RenderTap.h"
 
 #ifndef __INTELLISENSE__
 #include "streamengine.tmh"
@@ -1337,8 +1338,8 @@ CRenderStreamEngine::CRenderStreamEngine(
     m_LbRunBegan(FALSE)
 {
     PAGED_CODE();
-    KeInitializeEvent(&m_FirstRunDone, SynchronizationEvent, FALSE);
-    KeInitializeDpc(&m_FirstRunDpc, FirstRunDpc, this);
+    KeInitializeEvent(&m_TransitionDone, SynchronizationEvent, FALSE);
+    KeInitializeDpc(&m_TransitionDpc, TransitionDpc, this);
 }
 
 _Use_decl_annotations_
@@ -1388,6 +1389,9 @@ CRenderStreamEngine::ReleaseHardware()
 
     LoopbackRenderStop(TRUE);
     InterlockedExchange64(&m_LbReleased, 0);
+    m_TapResumePacket = 0;
+    m_TapFrame = 0;
+    m_TapAtEos = FALSE;
     InterlockedExchange(&m_LbRunBegan, FALSE);
     m_LbRetiredPlusOne = 0;
     for (ULONG i = 0; i < MAX_PACKET_COUNT; ++i)
@@ -1428,6 +1432,7 @@ CRenderStreamEngine::AssignDrmContentId(
     // stream indicates that the stream is CopyProtected, stop writing to disk.
     //
     m_SaveData.Disable(DrmRights->CopyProtect);
+    TapSetProtection(DrmRights->CopyProtect || DrmRights->DigitalOutputDisable);
 
     //
     // From MSDN:
@@ -1581,6 +1586,155 @@ LoopbackReissue(volatile LONG64* Slot, ULONGLONG Packet)
         }
         observed = previous;
     }
+}
+
+ULONG CRenderStreamEngine::TapFormat()
+{
+    if (AppRingFormatIs(&m_LbFormat))
+        return NF_VMIC_TAP_FLOAT32;
+    if (m_LbFormat.SampleRate == NF_VMIC_SAMPLE_RATE && m_LbFormat.Channels == 2 && m_LbFormat.BitsPerSample == 32 &&
+        m_LbFormat.ValidBitsPerSample == 24 && m_LbFormat.BlockAlign == 8 && IsEqualGUID(m_LbFormat.SubFormat, KSDATAFORMAT_SUBTYPE_PCM))
+        return NF_VMIC_TAP_PCM24;
+    return 0;
+}
+
+VOID CRenderStreamEngine::TapSetFormat()
+{
+    NF_RENDER_TAP* tap = &m_Loopback->Tap;
+    ULONG format = TapFormat();
+    if (tap->Format == format && tap->PacketFrames == m_LbPacketFrames)
+        return;
+    if (tap->Header != NULL)
+        NfTapBegin(tap);
+    if (tap->Format != format)
+        tap->ValidFrom = tap->WriteFrame;
+    tap->Format = format;
+    tap->PacketFrames = m_LbPacketFrames;
+    if (tap->Header != NULL)
+        NfTapEnd(tap, NfTapState(tap));
+}
+
+// Called from pageable AssignDrmContentId. Keep the locked region resident, and exclude the two potentially
+// prefilled DMA slots on removal of rights; switching policy cannot export a slot submitted under the old rights.
+VOID CRenderStreamEngine::TapSetProtection(BOOLEAN Protected)
+{
+    if (m_Loopback == NULL)
+        return;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_Loopback->Lock, &irql);
+    if (m_TapProtected != Protected)
+    {
+        NF_RENDER_TAP* tap = &m_Loopback->Tap;
+        m_TapProtected = Protected;
+        if (m_TapRunning)
+        {
+            if (Protected)
+                ++tap->Protected;
+            else
+                --tap->Protected;
+            NfTapStateChanged(tap);
+        }
+        if (!Protected)
+            m_TapResumePacket = (ULONGLONG)ReadNoFence64((LONG64*)&m_CurrentPacket) + MAX_PACKET_COUNT;
+    }
+    KeReleaseSpinLock(&m_Loopback->Lock, irql);
+}
+
+// Publish only the retiring packet. A look-ahead packet may still be replaced by ACX. Its final revision is in the
+// ordinary loopback history by this point. Use the DMA slot when this pin runs alone while a paused pin retains
+// loopback ownership. At Pause the clock and authenticated release snapshot limit the unfinished packet.
+VOID CRenderStreamEngine::TapRetire(ULONGLONG Packet, ULONG Frames, BOOLEAN AtPause)
+{
+    PLOOPBACK_RING ring = m_Loopback;
+    NF_RENDER_TAP* tap = &ring->Tap;
+    if (!m_TapRunning)
+        return;
+    ULONGLONG eos;
+    LONG64 releases = LoopbackDecodeEos(AtPause ? m_LbPausedReleases : ReadAcquire64(&m_LbReleased), m_LbPacketFrames, &eos);
+    ULONGLONG start = Packet * m_LbPacketFrames;
+    // A sealed pin can stay in Run indefinitely. Charge its final frames before clearing RUNNING, even when no
+    // app has a tap yet or this pin was suppressed. A later attach must observe the actual idle state.
+    const BOOLEAN atEos = eos && start + Frames >= eos - 1;
+    if (eos)
+        Frames = start < eos - 1 ? (ULONG)MIN((ULONGLONG)Frames, eos - 1 - start) : 0;
+    ULONGLONG end = start + Frames;
+    const BOOLEAN exportable = tap->Header != NULL && tap->Running == 1 && !tap->Protected && Packet >= m_TapResumePacket;
+    if (exportable)
+        TapSetFormat();
+    if (atEos)
+        m_TapAtEos = TRUE;
+    if (!exportable || tap->Format == 0 || m_TapFrame >= end || Frames == 0)
+    {
+        if (atEos)
+            TapIdle();
+        return;
+    }
+    ULONG offset = m_TapFrame > start ? (ULONG)(m_TapFrame - start) : 0;
+    m_TapFrame = end;
+    const BOOLEAN available = !releases || m_PacketsCount != MAX_PACKET_COUNT || LoopbackHasPacket(releases, Packet);
+    const ULONGLONG source = m_LbAnchor + start;
+    const BOOLEAN history = ring->Owner == this && m_LbAnchorValid && source >= ring->ValidFrom && source <= ring->WritePos &&
+        ring->WritePos - source <= m_LbRingFrames && Frames <= ring->WritePos - source;
+    const ULONG slot = (ULONG)(Packet % m_PacketsCount);
+    const BOOLEAN frozen = !AtPause || (Packet == (ULONGLONG)ReadNoFence64((LONG64*)&m_CurrentPacket) &&
+        Packet >= m_LbRetiredPlusOne && m_LbPausedReissue[slot] == ReadAcquire64(&m_LbReissue[slot]));
+    PUCHAR dma = available && frozen ? LoopbackPacketBuffer(slot) : NULL;
+    const ULONG count = Frames - offset;
+    const ULONGLONG newWrite = tap->WriteFrame + count;
+    // If a client's single DMA packet exceeds our entire window retain only its newest frames; the absolute
+    // positions still report every overwritten frame. Every DPC copies at most the fixed history capacity.
+    const ULONG omitted = count > NF_VMIC_TAP_FRAMES ? count - NF_VMIC_TAP_FRAMES : 0;
+    offset += omitted;
+    ULONGLONG write = tap->WriteFrame + omitted;
+    NfTapBegin(tap);
+    while (offset < Frames)
+    {
+        ULONG index = (ULONG)write & (NF_VMIC_TAP_FRAMES - 1);
+        ULONG chunk = MIN(Frames - offset, NF_VMIC_TAP_FRAMES - index);
+        PUCHAR dest = (PUCHAR)(tap->Header + 1) + (SIZE_T)index * NF_VMIC_FRAME_BYTES;
+        if (history)
+            LoopbackRingRead(ring->Buffer, m_LbRingFrames, NF_VMIC_FRAME_BYTES, source + offset, dest, chunk);
+        else if (dma != NULL)
+            RtlCopyMemory(dest, dma + (SIZE_T)offset * NF_VMIC_FRAME_BYTES, (SIZE_T)chunk * NF_VMIC_FRAME_BYTES);
+        else
+            RtlZeroMemory(dest, (SIZE_T)chunk * NF_VMIC_FRAME_BYTES);
+        offset += chunk;
+        write += chunk;
+    }
+    tap->WriteFrame = newWrite;
+    if (newWrite - tap->ValidFrom > NF_VMIC_TAP_FRAMES)
+        tap->ValidFrom = newWrite - NF_VMIC_TAP_FRAMES;
+    NfTapEnd(tap, NfTapState(tap));
+    if (atEos)
+        TapIdle();
+}
+
+VOID CRenderStreamEngine::TapIdle()
+{
+    if (!m_TapRunning)
+        return;
+    m_TapRunning = FALSE;
+    NF_RENDER_TAP* tap = &m_Loopback->Tap;
+    --tap->Running;
+    if (m_TapProtected)
+        --tap->Protected;
+    NfTapStateChanged(tap);
+}
+
+// Called with the loopback lock by the transition DPC or the final synchronous stop. The cutoff and release
+// tags were frozen at Pause entry. A racing timer can already have published all or part of this packet.
+VOID CRenderStreamEngine::TapPauseLocked()
+{
+    if (!m_TapRunning)
+        return;
+    ULONGLONG cutoff = PauseEndPlusOne();
+    if (m_Loopback->Tap.Header != NULL && cutoff != 0)
+    {
+        ULONGLONG start = LoopbackAnchor() + m_LbPausedPacket * m_LbPacketFrames;
+        if (cutoff - 1 > start)
+            TapRetire(m_LbPausedPacket, (ULONG)MIN((ULONGLONG)m_LbPacketFrames, cutoff - 1 - start), TRUE);
+    }
+    TapIdle();
 }
 
 // Trace metadata for one optional startup diagnostic. Report frame indices only (-1: entirely zero).
@@ -1774,10 +1928,10 @@ CRenderStreamEngine::BeginRunClock()
         // Only one initial Run per prepared hardware lifetime; no loopback locks held while waiting. The SynchronizationEvent
         // is consumed by this wait, including when the DPC finished before the wait began. Run arms its timer only afterwards.
         // FALSE means this same per-stream DPC is already queued. Its completion is still the one to wait for.
-        const BOOLEAN queued = KeInsertQueueDpc(&m_FirstRunDpc, NULL, NULL);
+        const BOOLEAN queued = KeInsertQueueDpc(&m_TransitionDpc, NULL, NULL);
         NT_ASSERT(queued);
         UNREFERENCED_PARAMETER(queued);
-        (void)KeWaitForSingleObject(&m_FirstRunDone, Executive, KernelMode, FALSE, NULL);
+        (void)KeWaitForSingleObject(&m_TransitionDone, Executive, KernelMode, FALSE, NULL);
         return;
     }
     LoopbackRenderPass(TRUE);
@@ -1785,15 +1939,26 @@ CRenderStreamEngine::BeginRunClock()
 
 _Use_decl_annotations_
 VOID
-CRenderStreamEngine::FirstRunDpc(KDPC* Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
+CRenderStreamEngine::TransitionDpc(KDPC* Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
 {
     UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
     CRenderStreamEngine* engine = static_cast<CRenderStreamEngine*>(Context);
-    engine->LoopbackRenderPass(TRUE);
+    if (Arg1 == NULL)
+        engine->LoopbackRenderPass(TRUE);
+    else
+    {
+        KeAcquireSpinLockAtDpcLevel(&engine->m_Loopback->Lock);
+        if (engine->m_Loopback->Owner == engine && engine->m_TapRunning && engine->m_Loopback->Tap.Header != NULL)
+        {
+            engine->RefreshReissuedPackets();
+            engine->CopyReleasedPackets(engine->PauseEndPlusOne() - 1);
+        }
+        engine->TapPauseLocked();
+        KeReleaseSpinLockFromDpcLevel(&engine->m_Loopback->Lock);
+    }
     // Last stream access. ReleaseHardware subsequently flushes queued DPCs before the stream object can be deleted.
-    KeSetEvent(&engine->m_FirstRunDone, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&engine->m_TransitionDone, IO_NO_INCREMENT, FALSE);
 }
 
 _Use_decl_annotations_
@@ -1802,6 +1967,7 @@ NTSTATUS
 CRenderStreamEngine::Pause()
 {
     NTSTATUS status;
+    BOOLEAN tapDpc = FALSE;
 
     PAGED_CODE();
 
@@ -1819,12 +1985,19 @@ CRenderStreamEngine::Pause()
         LARGE_INTEGER pauseQpc = KeQueryPerformanceCounter(NULL);
         ULONGLONG end = LoopbackHnsToFrames(QpcToHns(pauseQpc), m_LbFormat.SampleRate);
         InterlockedExchange64(&m_LbPauseEndPlusOne, (LONG64)(end + 1));
+        // The MDL hint is never dereferenced outside the ring lock. It only avoids a DPC on untapped cables.
+        // Queue before the synchronous timer stop and passive ring-lock acquisition so the router has a
+        // final packet/idle notification even if Driver Verifier stalls either operation.
+        if (ReadPointerNoFence((volatile const PVOID*)&m_Loopback->Tap.Header) != NULL)
+            tapDpc = KeInsertQueueDpc(&m_TransitionDpc, this, NULL);
         if (NF_LOOPBACK_TRACE_ENABLED())
         {
             DoTraceMessage(FLAG_STREAM, "render Pause stream=%lu qpc=%I64d end=%I64u", m_Serial, pauseQpc.QuadPart, end);
         }
     }
     status = CStreamEngine::Pause();
+    if (tapDpc)
+        (void)KeWaitForSingleObject(&m_TransitionDone, Executive, KernelMode, FALSE, NULL);
 
     if (NT_SUCCESS(status))
     {
@@ -2051,6 +2224,16 @@ CRenderStreamEngine::LoopbackRenderPass(
         // client's second DMA slot before Start returns just because this lock was delayed.
         CStreamEngine::BeginRunClock();
         InterlockedExchange64(&m_LbPauseEndPlusOne, 0);
+        if (!m_TapRunning && !m_TapAtEos)
+        {
+            m_TapRunning = TRUE;
+            ++ring->Tap.Running;
+            if (m_TapProtected)
+                ++ring->Tap.Protected;
+            if (ring->Tap.Running == 1)
+                TapSetFormat();
+            NfTapStateChanged(&ring->Tap);
+        }
     }
 
     if (ring->Buffer == NULL)
@@ -2287,6 +2470,18 @@ CRenderStreamEngine::LoopbackRenderPass(
     }
 
 exit:
+    if (!AtRun && m_TapRunning && (ring->Tap.Header != NULL || ReadNoFence64(&m_LbReleased) < 0))
+    {
+        ULONGLONG packet = (ULONGLONG)ReadNoFence64((LONG64*)&m_CurrentPacket);
+        ULONGLONG cutoff = PauseEndPlusOne();
+        ULONG due = m_LbPacketFrames;
+        if (cutoff)
+        {
+            ULONGLONG start = LoopbackAnchor() + packet * m_LbPacketFrames;
+            due = cutoff - 1 > start ? (ULONG)MIN((ULONGLONG)due, cutoff - 1 - start) : 0;
+        }
+        TapRetire(packet, due, cutoff != 0);
+    }
     if (completingPlusOne != 0)
     {
         // Close the slot to capture-side DMA reads before unlocking, including the interval between ProcessPacket
@@ -2364,6 +2559,10 @@ CRenderStreamEngine::LoopbackRenderStop(
         }
     }
 
+    if (ReleaseOwnership)
+        TapIdle();
+    else
+        TapPauseLocked();
     KeReleaseSpinLock(&ring->Lock, oldIrql);
     if (inactiveQpc.QuadPart != 0)
     {

@@ -6,6 +6,8 @@
 //! Append a separate virtual playback endpoint ID and its paired recording ID to include WASAPI destination churn.
 //! `monitor A B <seconds> default|min` plays to A In, captures its WASAPI monitor in the mixer and records B Out.
 //! `cable-out` runs the same measurement with standalone A's recording endpoint as the mixer's source.
+//! `tap` routes A In's driver tap to B while A Out carries an independent feed. `tap-mix` also checks two simultaneous
+//! shared players, separate stops/restarts, and a route opened while the playback device is idle.
 //! All times are host packet receipts. The input witness is a separate monitoring bus. A and B each subscribe directly to the source.
 #[path = "branch_probe/continuity.rs"]
 mod continuity;
@@ -15,6 +17,8 @@ mod signal;
 mod streams;
 #[path = "branch_probe/switch.rs"]
 mod switch;
+#[path = "branch_probe/tap_pair.rs"]
+mod tap_pair;
 
 use llcable_audio::{RouteConfig, Session};
 use llcable_routing::{Bus, Effect, Send, Tap};
@@ -163,7 +167,7 @@ fn underrun_events(control: &nf_vmic::Device, previous: u64, marks: &Marks, reco
     Ok(())
 }
 
-fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, monitor: bool) -> Result<(), String> {
+fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mode: &str) -> Result<(), String> {
     let open = match period {
         "default" => Playback::open_default_period,
         "min" => Playback::open,
@@ -180,11 +184,12 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
     if input == output || llcable_sdk::diagnostics(input).map_err(|e| e.to_string())?.attached {
         return Err("Use two different cables with no feed attached to the playback source.".into());
     }
-    let (selector, source_description) = if monitor {
-        (format!("loopback:acx-ll-cable:{input}/speakers"), "In playback monitor")
-    } else {
-        (format!("acx-ll-cable:{input}/microphone"), "Out")
+    let (selector, source_description) = match mode {
+        "monitor" => (format!("wasapi-loopback:acx-ll-cable:{input}/speakers"), "In playback monitor"),
+        "tap" | "tap-mix" => (format!("loopback:acx-ll-cable:{input}/speakers"), "In render tap"),
+        _ => (format!("acx-ll-cable:{input}/microphone"), "Out"),
     };
+    let tap = matches!(mode, "tap" | "tap-mix");
     let engineering = nf_vmic::Device::open_path(&nf_vmic::protocol::control_path(&output))
         .ok()
         .and_then(|dev| dev.stats().ok().map(|s| (dev, s.underrun_events_logged)));
@@ -203,28 +208,49 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
     // The player's one second of initial silence gives the mixer and its verification readers time to join.
     // In monitor mode A Out can independently witness the submitted samples, even if the Windows monitor misses them.
     // When the mixer itself opens A Out exclusively, it already owns this endpoint.
-    let upstream = if monitor {
+    let feed = tap.then(|| streams::independent_feed(input)).transpose()?;
+    let upstream = if mode != "cable-out" {
         let (_, input_mic) = find(source, EndpointKind::Microphone)?;
-        Some(record(input_mic, marks.clone(), seconds)?)
+        Some(record(input_mic, marks.clone(), seconds.max(5))?)
     } else {
         None
     };
+    if mode == "tap-mix" {
+        return tap_mix(config, player, reader, marks, upstream.unwrap(), feed.unwrap(), open);
+    }
     let player = streams::play_with(player, marks.clone(), seconds, open)?;
     let session = Session::start(config)?;
     let rec = record(reader, marks.clone(), seconds)?;
+    let joined = marks.now();
+    // The player remains active for >= 2 s. Measure the actual source period before its stop switches an idle tap to 128 frames.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let active_period = session.snapshot().inputs[0].period_frames;
     let sent = player.finish(false)?;
+    // Keep the recorder pulling while the graph changes from playback packets to clocked silence.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let end = marks.now();
     let status = session.snapshot();
     let rec = rec.finish(true)?;
     if let Some(upstream) = upstream {
         let witness = upstream.finish(true)?;
-        let signal_start = witness.frames.iter().position(|&f| f != [0.; 2]).unwrap_or(witness.frames.len());
-        let signal_end = witness.frames.iter().rposition(|&f| f != [0.; 2]).map_or(signal_start, |i| i + 1);
-        let source_signal = &witness.frames[signal_start..signal_end];
-        let source_exact = source_signal.len() == sent.frames && source_signal.iter().enumerate().all(|(i, &f)| decode(f) == Some(i));
-        println!("Independent LLCable-{source} Out witness received the complete {}-frame stereo sequence: {source_exact}.", sent.frames);
-        if !source_exact {
-            return Err("Source playback failed the independent stereo witness.".into());
+        if tap {
+            verify_independent(&witness, joined, end)?;
+        } else {
+            let signal_start = witness.frames.iter().position(|&f| f != [0.; 2]).unwrap_or(witness.frames.len());
+            let signal_end = witness.frames.iter().rposition(|&f| f != [0.; 2]).map_or(signal_start, |i| i + 1);
+            let source_signal = &witness.frames[signal_start..signal_end];
+            let source_exact = source_signal.len() == sent.frames && source_signal.iter().enumerate().all(|(i, &f)| decode(f) == Some(i));
+            println!(
+                "Independent LLCable-{source} Out witness received the complete {}-frame stereo sequence: {source_exact}.",
+                sent.frames
+            );
+            if !source_exact {
+                return Err("Source playback failed the independent stereo witness.".into());
+            }
         }
+    }
+    if let Some(feed) = feed {
+        feed.finish(true)?;
     }
     let src = status.inputs[0];
     let dst = status.outputs[0];
@@ -234,7 +260,7 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
         sent.frames,
         sent.period,
         sent.fill,
-        src.period_frames,
+        active_period,
         rec.period,
         src.dropped_frames,
         dst.dropped_frames,
@@ -258,6 +284,70 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
     fidelity
 }
 
+fn verify_independent(rec: &Recording, joined: u64, end: u64) -> Result<(), String> {
+    let active = rec.during(joined + 100_000_000, end);
+    if active.frames.len() < RATE / 2 || active.frames.iter().any(|&f| f != streams::APP_FEED) {
+        return Err("A Out lost its independent feed or contained samples from A In.".into());
+    }
+    println!("Independent A Out received {} consecutive stereo frames of its own feed while the tap ran.", active.frames.len());
+    Ok(())
+}
+
+fn tap_mix(
+    config: RouteConfig, player: String, reader: String, marks: Marks, upstream: streams::Worker<Recording>, feed: streams::Worker<()>,
+    open: fn(&str) -> Result<Playback, String>,
+) -> Result<(), String> {
+    // Each epoch has a long stable middle, away from Windows' start/stop ramp and any pending device packets.
+    let mut epochs = Vec::new();
+    let mut observe = |name, wanted| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let start = marks.now();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        epochs.push((name, wanted, start, marks.now()));
+    };
+    let session = Session::start(config)?;
+    let b = record(reader, marks.clone(), 5)?;
+    let joined = marks.now();
+    const FIRST: [f32; 2] = [0.125, -0.0625];
+    const SECOND: [f32; 2] = [-0.03125, 0.25];
+    let sum = [FIRST[0] + SECOND[0], FIRST[1] + SECOND[1]];
+    observe("idle", [0.; 2]);
+    let first = streams::constant_player(player.clone(), FIRST, open)?;
+    observe("first player", FIRST);
+    let second = streams::constant_player(player.clone(), SECOND, open)?;
+    observe("both players", sum);
+    first.finish(true)?;
+    observe("second player", SECOND);
+    second.finish(true)?;
+    observe("stopped", [0.; 2]);
+    let restarted = streams::constant_player(player, FIRST, open)?;
+    observe("restarted", FIRST);
+    restarted.finish(true)?;
+    observe("last player stopped", [0.; 2]);
+    let status = session.snapshot();
+    let end = marks.now();
+    let rec = b.finish(true)?;
+    let witness = upstream.finish(true)?;
+    feed.finish(true)?;
+    verify_independent(&witness, joined, end)?;
+    for (name, expected, from, until) in epochs {
+        let audio = rec.during(from, until);
+        let matches = audio.frames.iter().filter(|&&f| f == expected).count();
+        println!("{name}: {matches}/{} frames matched the expected stereo mix.", audio.frames.len());
+        if audio.frames.len() < RATE / 8 || matches != audio.frames.len() {
+            return Err(format!("Unexpected tap mix during {name}."));
+        }
+    }
+    if !status.running || status.outputs_offline[0] || status.inputs[0].dropped_frames != 0 || status.outputs[0].dropped_frames != 0 {
+        return Err(status.error.unwrap_or("Route stopped or lost frames while switching active players.".into()));
+    }
+    println!("Tap mix route reported {} active underrun frames.", status.outputs[0].underrun_frames);
+    if status.outputs[0].underrun_frames != 0 {
+        return Err("The mixer reported active underruns across player transitions.".into());
+    }
+    Ok(())
+}
+
 fn duration(text: &str) -> Result<usize, String> {
     let seconds = text.parse().map_err(|_| "Invalid duration.")?;
     if !(2..=MAX_SECONDS).contains(&seconds) {
@@ -269,13 +359,19 @@ fn duration(text: &str) -> Result<usize, String> {
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [mode, source, destination, seconds, period] = args.as_slice()
-        && matches!(mode.as_str(), "monitor" | "cable-out")
+        && matches!(mode.as_str(), "tap-pair" | "tap-pair-coded")
     {
-        return cable_route(source, destination, duration(seconds)?, period, mode == "monitor");
+        let probe = if mode == "tap-pair" { tap_pair::run } else { tap_pair::coded };
+        return probe(source, destination, duration(seconds)?, period);
+    }
+    if let [mode, source, destination, seconds, period] = args.as_slice()
+        && matches!(mode.as_str(), "monitor" | "cable-out" | "tap" | "tap-mix")
+    {
+        return cable_route(source, destination, duration(seconds)?, period, mode);
     }
     let [mode, capture, player, a, b, seconds, extra @ ..] = args.as_slice() else {
         return Err(concat!(
-            "Usage: branch_probe monitor|cable-out <source cable label> <destination cable label> <seconds> default|min\n",
+            "Usage: branch_probe monitor|cable-out|tap|tap-mix|tap-pair|tap-pair-coded <source> <destination> <seconds> default|min\n",
             "or branch_probe dry|rnnoise|switch|continuity|destinations <source capture ID> <source playback ID> <A label> ",
             "<B label> <seconds> [continuity: setup executable | destinations: external playback ID and paired capture ID]",
         )
