@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use llcable_audio::RouteConfig;
-use llcable_control::routing::{Bus, Ducking, Effect, Send as AudioSend, StageMeter, Tap};
+use llcable_control::routing::{AlignmentMode, Bus, Ducking, Effect, Send as AudioSend, StageMeter, Tap};
 use llcable_control::voice::{DeviceInfo, Flow};
 use llcable_control::{CableId, CableInfo};
 use llcable_effects::{EffectInfo, FxControl};
@@ -125,11 +125,26 @@ pub struct Mix {
     pub sends: Vec<SourceSend>,
     pub effects: Vec<Stage>,
     pub muted: bool,
-    /// Compensate declared DSP delay differences before summing this destination's sends.
-    #[serde(default)]
-    pub align_inputs: bool,
+    /// Choose which sends to compensate before summing this destination.
+    #[serde(default, deserialize_with = "read_alignment")]
+    pub align_inputs: AlignmentMode,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disconnected: BTreeMap<String, SourceSend>,
+}
+
+fn read_alignment<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<AlignmentMode, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Mode(AlignmentMode),
+        Toggle(bool),
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Mode(mode) => mode,
+        Saved::Toggle(true) => AlignmentMode::On,
+        // The previous mixer wrote false for every untouched mix. Named modes now preserve an explicit Off.
+        Saved::Toggle(false) => AlignmentMode::Automatic,
+    })
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -758,12 +773,9 @@ fn prepare(settings: &Settings, inventory: &Inventory, previous: Option<&Channel
     let mut cables = Vec::new();
     let mut output_buses = Vec::new();
     let mut playback = Vec::new();
-    let mut align_inputs = Vec::new();
+    let mut align_inputs = vec![AlignmentMode::Automatic; buses.len()];
     for (out, bus) in outputs {
-        if settings.mixes[&out.id].align_inputs {
-            align_inputs.resize(buses.len(), false);
-            align_inputs[bus] = true;
-        }
+        align_inputs[bus] = settings.mixes[&out.id].align_inputs;
         if let Some(cable) = out.cable {
             cables.push(cable);
             output_buses.push(bus);
@@ -876,13 +888,26 @@ mod tests {
     }
 
     #[test]
-    fn old_mixes_leave_alignment_off_and_presets_keep_each_outputs_choice() {
+    fn old_mixes_adopt_automatic_and_presets_keep_each_outputs_explicit_choice() {
         let old: Mix = serde_json::from_str(r#"{"sends":[],"effects":[],"muted":false}"#).unwrap();
-        assert!(!old.align_inputs);
-        let aligned = Mix { align_inputs: true, ..old.clone() };
-        let preset = Preset { mixes: [("A".into(), old), ("B".into(), aligned)].into(), source_effects: BTreeMap::new() };
-        let saved = serde_json::to_string(&preset).unwrap();
-        assert_eq!(serde_json::from_str::<Preset>(&saved).unwrap(), preset);
+        assert_eq!(old.align_inputs, AlignmentMode::Automatic);
+        assert_eq!(Mix::default().align_inputs, AlignmentMode::Automatic);
+        let mut mixes = BTreeMap::new();
+        for (legacy, expected) in [(false, AlignmentMode::Automatic), (true, AlignmentMode::On)] {
+            let data = serde_json::json!({"sends": [], "effects": [], "muted": false, "align_inputs": legacy});
+            let decoded: Mix = serde_json::from_value(data).unwrap();
+            assert_eq!(decoded.align_inputs, expected);
+            mixes.insert(legacy.to_string(), decoded);
+        }
+        mixes.insert("explicit".into(), Mix { align_inputs: AlignmentMode::Off, ..old });
+        let preset = Preset { mixes: mixes.clone(), source_effects: BTreeMap::new() };
+        let settings = Settings { mixes, presets: [("scene".into(), preset)].into(), ..Settings::default() };
+        let saved = serde_json::to_value(&settings).unwrap();
+        for (key, name) in [("false", "automatic"), ("true", "on"), ("explicit", "off")] {
+            assert_eq!(saved["mixes"][key]["align_inputs"], name);
+            assert_eq!(saved["presets"]["scene"]["mixes"][key]["align_inputs"], name);
+        }
+        assert_eq!(serde_json::from_value::<Settings>(saved).unwrap(), settings);
     }
 
     #[test]

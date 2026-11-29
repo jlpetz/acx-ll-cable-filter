@@ -1,4 +1,4 @@
-use llcable_routing::{Bus, Effect, Input, PacketEffect, Router, RoutingError, Send, Tap};
+use llcable_routing::{AlignmentMode, Bus, Effect, Input, PacketEffect, Router, RoutingError, Send, Tap};
 
 struct FixedDelay<const N: usize> {
     history: [[f32; 2]; N],
@@ -42,7 +42,7 @@ fn nested_merges_align_exact_samples_without_delaying_dry_siblings_or_charging_l
         ]
     };
     let mut aligned = Router::new_with_alignment(48_000, 13, 1, graph(), &[false, false, true, true, true]).unwrap();
-    let mut free = Router::new(48_000, 13, 1, graph()).unwrap();
+    let mut free = Router::new_with_alignment(48_000, 13, 1, graph(), &[]).unwrap();
     assert_eq!(aligned.send_delay_frames(2, 0), Some(5));
     assert_eq!(aligned.send_delay_frames(3, 1), Some(3));
     assert_eq!(free.send_delay_frames(3, 1), Some(0));
@@ -123,7 +123,7 @@ fn changing_the_consumer_preserves_retained_tap_history_including_silence_and_ne
 #[test]
 fn a_live_edit_cannot_use_inaccurate_placeholder_timing_even_if_the_old_graph_did_not_align() {
     let graph = |effects| vec![bus(&[Tap::Input(0)], effects), bus(&[Tap::Input(0), Tap::Bus(0)], vec![])];
-    let mut running = Router::new(48_000, 5, 1, graph(vec![delay::<3>()])).unwrap();
+    let mut running = Router::new_with_alignment(48_000, 5, 1, graph(vec![delay::<3>()]), &[]).unwrap();
     for placeholders in [vec![], vec![Effect::Gain(1.)], vec![delay::<2>()]] {
         let mut edit = Router::new_with_alignment(48_000, 5, 1, graph(placeholders), &[false, true]).unwrap();
         assert_eq!(running.activate_edit(&mut edit, &[(0, 0)]), Err(RoutingError::InvalidRetainedRack { old: 0, new: 0 }));
@@ -153,4 +153,57 @@ fn extending_a_producer_keeps_intermediate_tap_history_and_primes_its_changed_fi
     live.process(&inputs).unwrap();
     assert_eq!(live.output(2).unwrap(), [[0.; 2]; 2]);
     assert_eq!(live.output(3).unwrap(), [[1.; 2], [2.; 2]]);
+}
+
+#[test]
+fn automatic_aligns_each_split_separately_and_keeps_the_independent_input_immediate() {
+    let graph = || {
+        vec![
+            bus(&[Tap::Input(0)], vec![delay::<5>()]),
+            bus(&[Tap::Input(1)], vec![delay::<2>()]),
+            bus(&[Tap::Input(0), Tap::Bus(0), Tap::Input(1), Tap::Bus(1), Tap::Input(2)], vec![]),
+            bus(&[Tap::Input(0)], vec![]),
+        ]
+    };
+    let mut auto = Router::new(48_000, 6, 3, graph()).unwrap();
+    let mut off = Router::new_with_alignment_modes(48_000, 6, 3, graph(), &[AlignmentMode::Off; 4]).unwrap();
+    let mut on = Router::new_with_alignment_modes(48_000, 6, 3, graph(), &[AlignmentMode::On; 4]).unwrap();
+    let pulse = |amplitude| [amplitude, 0., 0., 0., 0., 0.];
+    let (a, b, c) = (pulse(1.), pulse(2.), pulse(4.));
+    for r in [&mut auto, &mut off, &mut on] {
+        r.process(&[Input::Mono(&a), Input::Mono(&b), Input::Mono(&c)]).unwrap();
+        assert_eq!(r.output(3).unwrap(), a.map(|s| [s; 2]));
+    }
+    assert_eq!(auto.output(2).unwrap(), [4., 0., 4., 0., 0., 2.].map(|s| [s; 2]));
+    assert_eq!(off.output(2).unwrap(), [7., 0., 2., 0., 0., 1.].map(|s| [s; 2]));
+    assert_eq!(on.output(2).unwrap(), [0., 0., 0., 0., 0., 10.].map(|s| [s; 2]));
+}
+
+#[test]
+fn copies_of_a_whole_mix_align_while_a_separate_constituent_keeps_its_timing() {
+    let graph = vec![
+        bus(&[Tap::Input(0), Tap::Input(1)], vec![]),
+        bus(&[Tap::Bus(0)], vec![delay::<3>()]),
+        bus(&[Tap::Bus(0), Tap::Stage(1, 0), Tap::Input(0)], vec![]),
+    ];
+    let mut auto = Router::new(48_000, 4, 2, graph).unwrap();
+    auto.process(&[Input::Mono(&[1., 0., 0., 0.]), Input::Mono(&[2., 0., 0., 0.])]).unwrap();
+    assert_eq!(auto.output(2).unwrap(), [[1.; 2], [0.; 2], [0.; 2], [6.; 2]]);
+}
+
+#[test]
+fn an_opaque_processor_breaks_absolute_alignment_but_can_feed_a_new_known_split() {
+    let graph = || {
+        vec![
+            bus(&[Tap::Input(0)], vec![Effect::Custom(Box::new(External)), delay::<3>()]),
+            bus(&[Tap::Stage(0, 0), Tap::Bus(0), Tap::Input(0)], vec![]),
+        ]
+    };
+    let mut auto = Router::new(48_000, 4, 1, graph()).unwrap();
+    auto.process(&[Input::Mono(&[1., 0., 0., 0.])]).unwrap();
+    assert_eq!(auto.output(1).unwrap(), [[1.; 2], [0.; 2], [0.; 2], [2.; 2]]);
+    assert_eq!(
+        Router::new_with_alignment_modes(48_000, 4, 1, graph(), &[AlignmentMode::Automatic, AlignmentMode::On]).err(),
+        Some(RoutingError::UnknownPathDelay { bus: 1, tap: Tap::Stage(0, 0) })
+    );
 }

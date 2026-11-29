@@ -1,5 +1,6 @@
-//! Exercise the shipping rack picker and alignment switch, with an independent WASAPI recorder reading each cable.
+//! Exercise the shipping rack and alignment pickers, with an independent WASAPI recorder reading each cable.
 use llcable_control::EndpointKind;
+use llcable_control::routing::AlignmentMode;
 use llcable_control::voice::{PlayRecordRequest, PlayTrack, TrackRole, cable_endpoint_selection, play_record};
 use windows_reactor::test::SlotId;
 
@@ -67,9 +68,30 @@ fn align_an_agc_send_without_delaying_the_dry_cable() {
     let agc = Kind::ALL.iter().position(|k| *k == Kind::AutoGain).unwrap();
     dispatch(&mut panel, picker, EventId::ComboBoxSelectionChanged, EventPayload::SelectionIndex(Some(agc)));
 
+    let name = format!("Align effect delays for {b_name}");
+    let picker = |p: &Panel| nodes(p).find(|&n| text_property(p, n, PropertyId::AutomationName) == Some(name.as_str())).unwrap();
+    let choose = |p: &mut Panel, i| {
+        let node = picker(p);
+        p.runtime_mut()
+            .record_property_observation(node, PropertyId::ComboBoxSelectedIndex, PropertyValue::SelectionIndex(Some(i)))
+            .unwrap();
+        dispatch(p, node, EventId::ComboBoxSelectionChanged, EventPayload::SelectionIndex(Some(i)));
+        click(p, "Apply changes");
+    };
+    assert_eq!(
+        panel.runtime().node(picker(&panel)).unwrap().property(PropertyId::ComboBoxSelectedIndex),
+        Some(&PropertyValue::SelectionIndex(Some(0)))
+    );
     let running = |p: &Panel| nodes(p).any(|n| text_property(p, n, PropertyId::TextBlockText) == Some("Audio running"));
+    let has_delay =
+        |p: &Panel| nodes(p).any(|n| text_property(p, n, PropertyId::TextBlockText) == Some("Applied alignment · 480 frames (10.00 ms)"));
     click(&mut panel, "Start audio");
-    wait(&mut panel, "unaligned audio", &running);
+    wait(&mut panel, "automatic alignment", &|p| running(p) && has_delay(p));
+    let automatic = peaks(&player, &out_b);
+    let dry = peaks(&player, &out_a);
+
+    choose(&mut panel, 1);
+    wait(&mut panel, "applied alignment off", &|p| running(p) && !has_delay(p));
     let unaligned = peaks(&player, &out_b);
     assert_eq!(unaligned.len(), 2 * IMPULSES, "expected separate dry and processed impulses: {unaligned:?}");
     for pair in unaligned.as_chunks::<2>().0 {
@@ -77,30 +99,26 @@ fn align_an_agc_send_without_delaying_the_dry_cable() {
         assert!((pair[0].1 - AMPLITUDE).abs() < 0.0001 && pair[1].1 > 0.004);
     }
 
-    let name = format!("Align effect delays for {b_name}");
-    let toggle = nodes(&panel).find(|&n| text_property(&panel, n, PropertyId::AutomationName) == Some(name.as_str())).unwrap();
-    dispatch(&mut panel, toggle, EventId::ToggleSwitchToggled, EventPayload::Bool(true));
-    click(&mut panel, "Apply changes");
-    wait(&mut panel, "applied delay", &|p| {
-        running(p) && nodes(p).any(|n| text_property(p, n, PropertyId::TextBlockText) == Some("Applied alignment · 480 frames (10.00 ms)"))
-    });
-    let aligned = peaks(&player, &out_b);
-    let dry = peaks(&player, &out_a);
-    assert_eq!((aligned.len(), dry.len()), (IMPULSES, IMPULSES), "aligned {aligned:?}, dry {dry:?}");
-    for (i, (sum, original)) in aligned.iter().zip(&dry).enumerate() {
-        assert!(sum.1 > AMPLITUDE + 0.004, "missing branch at impulse {i}: {sum:?}");
-        assert!((original.1 - AMPLITUDE).abs() < 0.0001);
-        let spacing = i * 3_000 + 7 * i % 41;
-        assert_eq!(original.0 - dry[0].0, spacing);
-        assert_eq!(sum.0 - aligned[0].0, spacing);
+    choose(&mut panel, 2);
+    wait(&mut panel, "alignment on", &|p| running(p) && has_delay(p));
+    let forced = peaks(&player, &out_b);
+    for sums in [&automatic, &forced] {
+        assert_eq!((sums.len(), dry.len()), (IMPULSES, IMPULSES), "aligned {sums:?}, dry {dry:?}");
+        for (i, (sum, original)) in sums.iter().zip(&dry).enumerate() {
+            assert!(sum.1 > AMPLITUDE + 0.004, "missing branch at impulse {i}: {sum:?}");
+            assert!((original.1 - AMPLITUDE).abs() < 0.0001);
+            let spacing = i * 3_000 + 7 * i % 41;
+            assert_eq!(original.0 - dry[0].0, spacing);
+            assert_eq!(sum.0 - sums[0].0, spacing);
+        }
     }
     click(&mut panel, "Stop audio");
     wait(&mut panel, "stop", &|p| nodes(p).any(|n| text_property(p, n, PropertyId::TextBlockText) == Some("Audio stopped")));
     let saved = patch::load(&file).unwrap();
-    assert!(saved.mixes[&b_id].align_inputs);
+    assert_eq!(saved.mixes[&b_id].align_inputs, AlignmentMode::On);
     assert_eq!(saved.mixes[&b_id].sends[0].effects[0].kind, Kind::AutoGain);
     println!(
-        "{IMPULSES} live impulse pairs 480 frames apart with alignment off, {IMPULSES} summed impulses with alignment on, \
-              {IMPULSES} dry impulses on the independent output."
+        "{IMPULSES} summed impulses in Automatic and On, {IMPULSES} pairs 480 frames apart in Off, \
+         {IMPULSES} dry impulses on the independent output."
     );
 }

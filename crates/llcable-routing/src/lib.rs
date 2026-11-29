@@ -20,12 +20,31 @@ pub use meter::{StageMeter, StageReading};
 use serde::{Deserialize, Serialize};
 
 /// A source index, or an earlier bus in the same graph. A forward bus reference (including feedback) is rejected at build time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Tap {
     Input(usize),
     Bus(usize),
     /// Output of a zero-based logical effect on an earlier bus, including effects sharing one block adapter.
     Stage(usize, usize),
+}
+
+/// How a destination compensates for the software processing delays of its audible sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignmentMode {
+    /// Align known differences between copies of the same input or upstream mix. Independent signals keep their own timing.
+    #[default]
+    Automatic,
+    /// Mix each send immediately.
+    Off,
+    /// Align every audible send to the latest one. Requires a known end-to-end software delay for each send.
+    On,
+}
+
+impl From<bool> for AlignmentMode {
+    fn from(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,13 +84,19 @@ pub struct GraphSpec {
 impl GraphSpec {
     /// Compile a stored patch for this stream; indexes in `buses` remain the indexes of the output packets.
     pub fn build(&self, sample_rate: u32, max_frames: usize) -> Result<Router, RoutingError> {
-        self.build_with_alignment(sample_rate, max_frames, &[])
+        self.build_with_alignment_modes(sample_rate, max_frames, &[])
     }
 
     /// Build a stored patch with the per-bus merge policy described by [`Router::new_with_alignment`].
     pub fn build_with_alignment(&self, sample_rate: u32, max_frames: usize, align_inputs: &[bool]) -> Result<Router, RoutingError> {
-        let buses = self.buses.iter().map(|bus| Bus { sends: bus.sends.clone(), effects: bus.effects.iter().map(Effect::from).collect() });
-        Router::new_with_alignment(sample_rate, max_frames, self.input_count, buses.collect(), align_inputs)
+        let buses = self.buses.iter().map(Bus::from).collect();
+        Router::new_with_alignment(sample_rate, max_frames, self.input_count, buses, align_inputs)
+    }
+
+    /// Compile with one mode per bus. An empty slice uses [`AlignmentMode::Automatic`] throughout.
+    pub fn build_with_alignment_modes(&self, sample_rate: u32, max_frames: usize, modes: &[AlignmentMode]) -> Result<Router, RoutingError> {
+        let buses = self.buses.iter().map(Bus::from).collect();
+        Router::new_with_alignment_modes(sample_rate, max_frames, self.input_count, buses, modes)
     }
 }
 
@@ -199,6 +224,12 @@ impl From<&EffectSpec> for Effect {
 pub struct Bus {
     pub sends: Vec<Send>,
     pub effects: Vec<Effect>,
+}
+
+impl From<&BusSpec> for Bus {
+    fn from(bus: &BusSpec) -> Self {
+        Self { sends: bus.sends.clone(), effects: bus.effects.iter().map(Effect::from).collect() }
+    }
 }
 
 impl Bus {
@@ -484,7 +515,7 @@ pub struct Router {
 
 impl Router {
     pub fn new(sample_rate: u32, max_frames: usize, input_count: usize, buses: Vec<Bus>) -> Result<Self, RoutingError> {
-        Self::new_with_alignment(sample_rate, max_frames, input_count, buses, &[])
+        Self::new_with_alignment_modes(sample_rate, max_frames, input_count, buses, &[])
     }
 
     /// Opt into software delay compensation at individual merges. `align_inputs` follows bus order, or can be empty for all off.
@@ -493,16 +524,29 @@ impl Router {
     pub fn new_with_alignment(
         sample_rate: u32, max_frames: usize, input_count: usize, buses: Vec<Bus>, align_inputs: &[bool],
     ) -> Result<Self, RoutingError> {
+        let modes = if align_inputs.is_empty() {
+            vec![AlignmentMode::Off; buses.len()]
+        } else {
+            align_inputs.iter().copied().map(AlignmentMode::from).collect()
+        };
+        Self::new_with_alignment_modes(sample_rate, max_frames, input_count, buses, &modes)
+    }
+
+    /// Compile delay compensation on the control thread. Supply one [`AlignmentMode`] per bus, or an empty slice for all Automatic.
+    /// Only audio paths establish a shared signal. Sidechain keys, microphone distance and device timing are outside this policy.
+    pub fn new_with_alignment_modes(
+        sample_rate: u32, max_frames: usize, input_count: usize, buses: Vec<Bus>, modes: &[AlignmentMode],
+    ) -> Result<Self, RoutingError> {
         if sample_rate == 0 {
             return Err(RoutingError::InvalidSampleRate);
         }
         if max_frames == 0 {
             return Err(RoutingError::InvalidCapacity);
         }
-        if !align_inputs.is_empty() && align_inputs.len() != buses.len() {
+        if !modes.is_empty() && modes.len() != buses.len() {
             return Err(RoutingError::AlignmentBusCount);
         }
-        let timing_needs = alignment::required_taps(&buses, align_inputs);
+        let timing_needs = alignment::required_taps(&buses, modes);
         let mut delays = Vec::new();
         let prefix_state = if buses.iter().any(Bus::requires_running_prefix) { PrefixState::AwaitingTransfer } else { PrefixState::Ready };
         let mut subscribed: Vec<Vec<bool>> = buses.iter().map(|b| vec![false; b.effects.len()]).collect();
@@ -615,9 +659,8 @@ impl Router {
             };
             let start = delays.len();
             let need = timing_needs.get(bus).copied().unwrap_or_default();
-            let input_delay =
-                alignment::prepare_sends(bus, align_inputs.get(bus) == Some(&true), need, &mut sends, &active, &mut delays, max_frames)?;
-            let timing = Timing::build(input_delay, need, &effects, count);
+            let input = alignment::prepare_sends(bus, need, &mut sends, &active, &mut delays, max_frames)?;
+            let timing = Timing::build(input, need, &effects, count);
             active.push(ActiveBus {
                 sends,
                 send_count,

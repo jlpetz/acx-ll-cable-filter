@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use capture::{IdleClock, Input};
 use clock::{Follower, Frame};
+pub use llcable_routing::AlignmentMode;
 use llcable_routing::{Bus, Router, RoutingError};
 pub use llcable_sdk::CableId;
 use llcable_wasapi::Packet;
@@ -38,8 +39,8 @@ pub struct RouteConfig {
     pub cables: Vec<CableId>,
     /// Input indexes refer to `inputs`. Bus indexes refer to earlier entries here.
     pub buses: Vec<Bus>,
-    /// Per bus, delay earlier sends to match the latest known DSP path at that merge. Empty leaves all buses unaligned.
-    pub align_inputs: Vec<bool>,
+    /// Per-bus DSP delay policy. An empty vector uses [`AlignmentMode::Automatic`] for every bus.
+    pub align_inputs: Vec<AlignmentMode>,
     /// Which bus each cable receives, in `cables` order. Multiple cables may subscribe to the same bus.
     pub output_buses: Vec<usize>,
     /// External WASAPI playback endpoint and its graph bus. These sinks follow the direct cables in [`RouteStatus::outputs`].
@@ -227,7 +228,8 @@ impl Session {
     }
 
     /// Software compensation in the most recently accepted patch. Output and send indexes follow the configuration's order.
-    /// An unaligned output returns `None`. This reads a control-side copy and never calls the driver or audio thread.
+    /// An output with alignment switched off returns `None`. In Automatic and On, zero means no delay was added to that send.
+    /// This reads a control-side copy and never calls the driver or audio thread.
     pub fn send_delay_frames(&self, output: usize, send: usize) -> Option<usize> {
         self.destinations.read().unwrap_or_else(|e| e.into_inner()).get(output)?.send_delays.get(send).copied()
     }
@@ -326,8 +328,8 @@ fn run(
         sources.push(Source { capture, buffer, expected: None });
     }
     let max_frames = sources[0].capture.capacity();
-    let mut router =
-        Router::new_with_alignment(48_000, max_frames, sources.len(), config.buses, &config.align_inputs).map_err(|e| e.to_string())?;
+    let mut router = Router::new_with_alignment_modes(48_000, max_frames, sources.len(), config.buses, &config.align_inputs)
+        .map_err(|e| e.to_string())?;
     destinations.record_alignment(&router, &config.align_inputs);
     init();
     router.prepare_thread();

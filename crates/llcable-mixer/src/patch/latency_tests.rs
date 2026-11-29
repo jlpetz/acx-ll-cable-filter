@@ -1,5 +1,5 @@
 //! Measure the running mixer's audio independently of any latency the effects or adapters declare.
-use llcable_control::routing::Router;
+use llcable_control::routing::{AlignmentMode, Router};
 use nf_core::latency::analysis::gcc_phat;
 use nf_stages::synth::{Voice, speech_like};
 
@@ -100,19 +100,20 @@ fn aligned_destination_delays_its_dry_stereo_send_through_cold_start_and_live_re
     let delay = nf_core::BLOCK + nf_stages::RNNOISE_LATENCY as usize + llcable_effects::SONORA_NS_DELAY;
     let signal: Vec<_> = (0..8192).map(|i| [((i * 17 % 223) as f32 - 111.) / 512., ((i * 53 % 211) as f32 - 105.) / 512.]).collect();
     for live in [false, true] {
-        settings.mixes.get_mut(&sum).unwrap().align_inputs = !live;
+        settings.mixes.get_mut(&sum).unwrap().align_inputs = if live { AlignmentMode::Off } else { AlignmentMode::Automatic };
         let initial = plan(&settings, &inv).unwrap();
         let [a, b, c] = initial.config.output_buses[..] else { panic!("three cable outputs") };
-        let mut graph = Router::new_with_alignment(48_000, PACKET, 1, initial.config.buses, &initial.config.align_inputs).unwrap();
+        let mut graph = Router::new_with_alignment_modes(48_000, PACKET, 1, initial.config.buses, &initial.config.align_inputs).unwrap();
         graph.prepare_thread();
         let switch = if live { 20 * PACKET } else { 0 };
         for (p, input) in signal.chunks(PACKET).enumerate() {
             let start = p * PACKET;
             if live && start == switch {
-                settings.mixes.get_mut(&sum).unwrap().align_inputs = true;
+                settings.mixes.get_mut(&sum).unwrap().align_inputs = AlignmentMode::Automatic;
                 let edited = plan_reusing(&settings, &inv, &initial.channels).unwrap();
                 assert_eq!(edited.config.output_buses, [a, b, c]);
-                let mut next = Router::new_with_alignment(48_000, PACKET, 1, edited.config.buses, &edited.config.align_inputs).unwrap();
+                let mut next =
+                    Router::new_with_alignment_modes(48_000, PACKET, 1, edited.config.buses, &edited.config.align_inputs).unwrap();
                 graph.activate_edit(&mut next, &edited.retained).unwrap();
             }
             graph.process_stereo(&[input]).unwrap();

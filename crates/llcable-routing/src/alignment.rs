@@ -1,10 +1,13 @@
 //! Delay compensation belongs to a send. Subscribers to the same tap with the same delay share its history and delayed packet.
-use super::{ActiveBus, Bus, Group, Input, RoutingError, SendMix, Tap, mix};
+use std::collections::{HashMap, HashSet};
+
+use super::{ActiveBus, AlignmentMode, Bus, Group, Input, RoutingError, SendMix, Tap, mix};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Need {
     final_tap: bool,
     stages: usize,
+    merge: Option<AlignmentMode>,
 }
 
 impl Need {
@@ -13,19 +16,42 @@ impl Need {
     }
 }
 
-/// Only query the stages needed for an aligned outgoing send. In particular an unknown effect on a sibling output or after a
-/// subscribed intermediate stage never interferes with the mix. Bus and stage indices are validated by the ordinary compiler.
-pub(super) fn required_taps(buses: &[Bus], align: &[bool]) -> Vec<Need> {
-    if !align.contains(&true) {
+/// Identify possible reconvergences first, so simple routes and mixes of independent inputs never query effect timing.
+/// Then mark the upstream taps needed to evaluate them. The regular compiler verifies all bus and stage indices.
+pub(super) fn required_taps(buses: &[Bus], modes: &[AlignmentMode]) -> Vec<Need> {
+    if !modes.is_empty() && modes.iter().all(|&m| m == AlignmentMode::Off) {
         return Vec::new();
     }
-    let mut needs = vec![Need::default(); buses.len()];
+    let mut needs = Vec::with_capacity(buses.len());
+    let mut origins = Vec::with_capacity(buses.len());
+    let mut seen = HashSet::new();
+    for (bus, spec) in buses.iter().enumerate() {
+        seen.clear();
+        let mut shared = false;
+        let mut count = 0;
+        for send in spec.sends.iter().filter(|s| s.gain != 0.0) {
+            let origin = match send.from {
+                Tap::Bus(i) | Tap::Stage(i, _) if i < bus => origins[i],
+                tap => tap,
+            };
+            shared |= !seen.insert(origin);
+            count += 1;
+        }
+        let origin = if seen.len() == 1 { *seen.iter().next().expect("one origin") } else { Tap::Bus(bus) };
+        origins.push(origin);
+        let mode = modes.get(bus).copied().unwrap_or_default();
+        let merge = match mode {
+            AlignmentMode::Automatic if shared => Some(mode),
+            AlignmentMode::On if count > 1 => Some(mode),
+            _ => None,
+        };
+        needs.push(Need { merge, ..Need::default() });
+    }
     for (bus, spec) in buses.iter().enumerate().rev() {
-        let audible = spec.sends.iter().filter(|s| s.gain != 0.0);
-        if !needs[bus].any() && !(align[bus] && audible.clone().take(2).count() == 2) {
+        if !needs[bus].any() && needs[bus].merge.is_none() {
             continue;
         }
-        for send in audible {
+        for send in spec.sends.iter().filter(|s| s.gain != 0.0) {
             match send.from {
                 Tap::Bus(i) if i < bus => needs[i].final_tap = true,
                 Tap::Stage(i, stage) if i < bus => needs[i].stages = needs[i].stages.max(stage.saturating_add(1)),
@@ -36,25 +62,56 @@ pub(super) fn required_taps(buses: &[Bus], align: &[bool]) -> Vec<Need> {
     needs
 }
 
-#[derive(Default)]
+/// Frames since `origin` (the input, last mixed signal or opaque effect), and since graph input when that is known.
+#[derive(Clone, Copy)]
+pub(super) struct Arrival {
+    origin: Tap,
+    frames: usize,
+    absolute: Option<usize>,
+}
+
+impl Arrival {
+    fn origin(origin: Tap, absolute: Option<usize>) -> Self {
+        Self { origin, frames: 0, absolute }
+    }
+
+    fn delayed(self, frames: usize, fallback: Tap) -> Self {
+        let absolute = self.absolute.and_then(|n| n.checked_add(frames));
+        match self.frames.checked_add(frames) {
+            Some(frames) => Self { frames, absolute, ..self },
+            None => Self::origin(fallback, absolute),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct RackDelay {
+    // When the rack has an opaque stage, subsequent fixed delays are still known relative to its output.
+    from_stage: Option<usize>,
+    frames: usize,
+}
+
 pub(super) struct Timing {
-    input_delay: Option<usize>,
-    rack_delays: Vec<Option<usize>>,
+    input: Arrival,
+    rack_delays: Vec<RackDelay>,
     final_tap: bool,
 }
 
 impl Timing {
-    fn at(&self, stage: Option<usize>) -> Option<usize> {
+    fn at(&self, bus: usize, stage: Option<usize>) -> Arrival {
         let rack = match stage {
             Some(i) => self.rack_delays[i],
-            None => self.rack_delays.last().copied().unwrap_or(Some(0)),
+            None => self.rack_delays.last().copied().unwrap_or_default(),
         };
-        self.input_delay?.checked_add(rack?)
+        match rack.from_stage {
+            Some(i) => Arrival { origin: Tap::Stage(bus, i), frames: rack.frames, absolute: None },
+            None => self.input.delayed(rack.frames, stage.map_or(Tap::Bus(bus), |i| Tap::Stage(bus, i))),
+        }
     }
 
-    pub(super) fn build(input_delay: Option<usize>, need: Need, groups: &[Group], count: usize) -> Self {
+    pub(super) fn build(input: Arrival, need: Need, groups: &[Group], count: usize) -> Self {
         let used = if need.final_tap { count } else { need.stages.min(count) };
-        Self { input_delay, rack_delays: rack_latency(groups, used).collect(), final_tap: need.final_tap }
+        Self { input, rack_delays: rack_latency(groups, used).collect(), final_tap: need.final_tap }
     }
 
     /// Replacement placeholders sometimes differ from the retained processors. Refuse mismatched timing before touching either
@@ -69,9 +126,9 @@ impl Timing {
 }
 
 /// Visit each logical stage only once, charging its whole group's packet framing once.
-fn rack_latency(groups: &[Group], count: usize) -> impl Iterator<Item = Option<usize>> + '_ {
-    let mut base = Some(0usize);
-    let mut prior = Some(0usize);
+fn rack_latency(groups: &[Group], count: usize) -> impl Iterator<Item = RackDelay> + '_ {
+    let mut base = RackDelay::default();
+    let mut prior = RackDelay::default();
     groups
         .iter()
         .take_while(move |g| g.first < count)
@@ -80,50 +137,71 @@ fn rack_latency(groups: &[Group], count: usize) -> impl Iterator<Item = Option<u
             if stage == 0 {
                 base = prior;
             }
-            prior = base.and_then(|frames| frames.checked_add(group.processor.latency_frames(stage)?));
+            prior = match group.processor.latency_frames(stage).and_then(|n| base.frames.checked_add(n)) {
+                Some(frames) => RackDelay { frames, ..base },
+                None => RackDelay { from_stage: Some(group.first + stage), frames: 0 },
+            };
             prior
         })
 }
 
 pub(super) fn prepare_sends(
-    bus: usize, align: bool, need: Need, sends: &mut [SendMix], earlier: &[ActiveBus], delays: &mut Vec<DelayLine>, max_frames: usize,
-) -> Result<Option<usize>, RoutingError> {
-    if !need.any() && !(align && sends.len() > 1) {
-        return Ok(None);
+    bus: usize, need: Need, sends: &mut [SendMix], earlier: &[ActiveBus], delays: &mut Vec<DelayLine>, max_frames: usize,
+) -> Result<Arrival, RoutingError> {
+    if !need.any() && need.merge.is_none() {
+        return Ok(Arrival::origin(Tap::Bus(bus), None));
     }
-    let tap_delay = |tap| match tap {
-        Tap::Input(_) => Some(0),
-        Tap::Bus(i) => earlier[i].timing.at(None),
-        Tap::Stage(i, stage) => earlier[i].timing.at(Some(stage)),
+    let arrival = |tap| match tap {
+        Tap::Input(_) => Arrival::origin(tap, Some(0)),
+        Tap::Bus(i) => earlier[i].timing.at(i, None),
+        Tap::Stage(i, stage) => earlier[i].timing.at(i, Some(stage)),
     };
-    let input_delay = if align && sends.len() > 1 {
-        let mut longest = 0;
-        for send in &*sends {
-            let delay = tap_delay(send.from).ok_or(RoutingError::UnknownPathDelay { bus, tap: send.from })?;
-            longest = longest.max(delay);
-        }
-        for send in sends {
-            let frames = longest - tap_delay(send.from).expect("validated path delay");
-            if frames > 0 {
-                let id = match delays.iter().position(|line| line.from == send.from && line.history.len() == frames) {
-                    Some(id) => id,
-                    None => {
-                        let id = delays.len();
-                        delays.push(DelayLine::new(send.from, frames, max_frames)?);
-                        id
-                    }
-                };
-                send.delay = Some(id);
+    let mut by_origin = HashMap::new();
+    let mut longest = 0;
+    for send in &*sends {
+        let a = arrival(send.from);
+        match need.merge {
+            Some(AlignmentMode::Automatic) => {
+                let entry = by_origin.entry(a.origin).or_insert(0);
+                *entry = a.frames.max(*entry);
             }
+            Some(AlignmentMode::On) => longest = longest.max(a.absolute.ok_or(RoutingError::UnknownPathDelay { bus, tap: send.from })?),
+            _ => {}
         }
-        Some(longest)
-    } else {
-        let mut arrivals = sends.iter().map(|s| tap_delay(s.from));
-        let first = arrivals.next().unwrap_or(Some(0));
-        // An uncompensated mix of differently timed signals has no single frame position downstream.
-        if arrivals.all(|next| next == first) { first } else { None }
-    };
-    Ok(input_delay)
+    }
+    let mut mix: Option<Arrival> = None;
+    for send in sends {
+        let a = arrival(send.from);
+        let frames = match need.merge {
+            Some(AlignmentMode::Automatic) => by_origin[&a.origin] - a.frames,
+            Some(AlignmentMode::On) => longest - a.absolute.expect("validated path delay"),
+            _ => 0,
+        };
+        if frames > 0 {
+            let id = match delays.iter().position(|line| line.from == send.from && line.frames() == frames) {
+                Some(id) => id,
+                None => {
+                    let id = delays.len();
+                    delays.push(DelayLine::new(send.from, frames, max_frames)?);
+                    id
+                }
+            };
+            send.delay = Some(id);
+        }
+        let a = a.delayed(frames, send.from);
+        mix = Some(match mix {
+            None => a,
+            Some(prev) => {
+                let absolute = prev.absolute.filter(|&v| Some(v) == a.absolute);
+                if (prev.origin, prev.frames) == (a.origin, a.frames) {
+                    Arrival { absolute, ..prev }
+                } else {
+                    Arrival::origin(Tap::Bus(bus), absolute)
+                }
+            }
+        });
+    }
+    Ok(mix.unwrap_or(Arrival::origin(Tap::Bus(bus), Some(0))))
 }
 
 pub(super) struct DelayLine {

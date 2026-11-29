@@ -2,7 +2,7 @@
 //! writers into the prepared slots and returns retired workers for the control thread to release.
 use std::sync::Arc;
 
-use llcable_routing::Router;
+use llcable_routing::{AlignmentMode, Router};
 
 use super::edits::StreamFormat;
 use super::inputs::{Device, Signal};
@@ -103,10 +103,10 @@ impl Plan {
         Ok(Self { destinations, buses, retained })
     }
 
-    pub fn record_alignment(&mut self, router: &Router, align_inputs: &[bool]) {
+    pub fn record_alignment(&mut self, router: &Router, align_inputs: &[AlignmentMode]) {
         for (destination, &bus) in self.destinations.iter_mut().zip(&self.buses) {
             destination.send_delays.clear();
-            if align_inputs.get(bus) == Some(&true) {
+            if align_inputs.get(bus) != Some(&AlignmentMode::Off) {
                 destination.send_delays.extend((0..).map_while(|send| router.send_delay_frames(bus, send)));
             }
         }
@@ -230,19 +230,27 @@ mod tests {
             fn process(&mut self, _: &mut [[f32; 2]], _: Option<Input<'_>>) {}
         }
 
-        let mut config = route(&[CableId(1), CableId(2)]);
-        config.buses[0].effects.push(Effect::Custom(Box::new(Delayed)));
-        config.buses.push(Bus { sends: vec![Send::unity(Tap::Input(0)), Send::unity(Tap::Bus(0))], effects: vec![] });
-        config.align_inputs = vec![false, true];
-        config.output_buses = vec![1, 0];
-        let mut plan = Plan::prepare(&config, &[], &[None], &[]).unwrap();
-        let router = Router::new_with_alignment(48_000, 128, 1, config.buses, &config.align_inputs).unwrap();
-        plan.record_alignment(&router, &config.align_inputs);
+        let config = |modes| {
+            let mut config = route(&[CableId(1), CableId(2)]);
+            config.buses[0].effects.push(Effect::Custom(Box::new(Delayed)));
+            config.buses.push(Bus { sends: vec![Send::unity(Tap::Input(0)), Send::unity(Tap::Bus(0))], effects: vec![] });
+            config.output_buses = vec![1, 0];
+            config.align_inputs = modes;
+            config
+        };
+        let auto = config(vec![]);
+        let mut plan = Plan::prepare(&auto, &[], &[None], &[]).unwrap();
+        let router = Router::new_with_alignment_modes(48_000, 128, 1, auto.buses, &auto.align_inputs).unwrap();
+        plan.record_alignment(&router, &auto.align_inputs);
         assert_eq!(plan.destinations[0].send_delays, [24, 0]);
-        assert!(plan.destinations[1].send_delays.is_empty());
+        assert_eq!(plan.destinations[1].send_delays, [0]);
 
-        plan.record_alignment(&router, &[]);
-        assert!(plan.destinations.iter().all(|d| d.send_delays.is_empty()));
+        let config = config(vec![AlignmentMode::On, AlignmentMode::Off]);
+        let mut plan = Plan::prepare(&config, &plan.destinations, &[None], &[]).unwrap();
+        let router = Router::new_with_alignment_modes(48_000, 128, 1, config.buses, &config.align_inputs).unwrap();
+        plan.record_alignment(&router, &config.align_inputs);
+        assert!(plan.destinations[0].send_delays.is_empty());
+        assert_eq!(plan.destinations[1].send_delays, [0]);
     }
 
     #[test]

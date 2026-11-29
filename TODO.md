@@ -264,6 +264,6 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - The owner chose mono and stereo for the first routing implementation. Preserve left and right on stereo routes. Surround is a later feature.
 - The cables use the same QPC time base. A split can write each ring in one pass. Each reader keeps its own packet timing and headroom. External clocks need drift control and heavy stages get a worker with a deadline.
 - Each cable now exposes its playback input through a render tap. The mixer routed shared 128- and 480-frame players into B bit-exactly while A Out carried an independent feed. Two shared apps playing into A were mixed correctly as each started and stopped. The detail file compares delivery against WASAPI.
-- Optional **Align effect delays** matches the known software delays of signals at the selected merge. Delay history is preallocated. Independent dry outputs keep their original samples and timing.
+- **Align effect delays** defaults to **Automatic**. Copies of the same signal align where they meet. Independent dry outputs keep their original timing. Each mix can override this with **Off** or **On**.
 **Next**: validate sustained multi-device clock behavior on physical hardware. Surround and arbitrary channel mapping remain later work.
 **Detail**: `doc/todo/24-routing-graph.md`

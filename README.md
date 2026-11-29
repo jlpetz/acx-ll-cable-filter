@@ -26,7 +26,7 @@ Source, send and destination racks accept ordered stages. AEC uses a selected re
 
 Pick **Automatic gain (Sonora AGC2)** in **Add effect** to level speech on one branch. It works with echo cancellation and denoising switched off. For a noisy microphone, put a denoiser or gate ahead of automatic gain so the gain stage receives a quieter background.
 
-When a destination mixes a dry signal with a processed copy, enable **Align effect delays** on that destination and select **Apply changes**. The faster sends wait for the slowest known effect path in that mix. Each send shows the applied delay in frames and milliseconds. Other destinations keep their own timing. Alignment defaults to off.
+**Align effect delays** defaults to **Automatic**. If a destination mixes your mic with a denoised copy of that same mic, the mixer delays the dry copy just enough for the two to arrive together. A music input in that mix and a separate dry mic output keep their own timing. **Off** keeps every send at its earliest arrival. **On** also aligns independent inputs using their known effect delays. Sends that Automatic adjusts show the added delay in frames and milliseconds.
 
 Select **Apply changes** to add or remove a cable or playback destination while audio runs. If the recording sources stay the same, the other destinations keep playing, their meters keep counting, and a new send can listen between two running effects. A change to which sources are captured briefly restarts the route.
 

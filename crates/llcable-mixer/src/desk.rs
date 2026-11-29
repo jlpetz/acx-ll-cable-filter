@@ -5,6 +5,7 @@ mod metrics;
 
 use llcable_audio::Level;
 use llcable_control::EndpointKind;
+use llcable_control::routing::AlignmentMode;
 use nf_gui::mixer_meter::{self, MeterMode, MeterPalette};
 use windows_reactor::*;
 
@@ -604,21 +605,28 @@ fn mixer(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                 );
             }
             right_pane.push(row(actions));
-            if count > 1 || mix.is_some_and(|m| m.align_inputs) {
-                let aligned = mix.is_some_and(|m| m.align_inputs);
+            let alignment = mix.map(|m| m.align_inputs).unwrap_or_default();
+            if count > 1 || alignment != AlignmentMode::Automatic {
+                let modes = [(AlignmentMode::Automatic, "Automatic"), (AlignmentMode::Off, "Off"), (AlignmentMode::On, "On")];
                 let dest = id.clone();
+                let sender = cx.sender();
                 right_pane.push(
-                    ToggleSwitch::new()
-                        .is_on(aligned)
+                    ComboBox::new()
+                        .items_source(modes.iter().map(|&(_, label)| label))
+                        .selected_index(modes.iter().position(|&(mode, _)| mode == alignment))
                         .is_enabled(!app.busy)
                         .automation_name(format!("Align effect delays for {name}"))
-                        .on_toggled(cx.callback(move |value| Msg::Edit(Edit::AlignInputs(dest.clone(), value))))
-                        .slots([
-                            SlotView::new(ToggleSwitchSlot::OnContent, "Align effect delays"),
-                            SlotView::new(ToggleSwitchSlot::OffContent, "Align effect delays"),
-                        ])
+                        .on_selection_changed(move |choice: Option<usize>| {
+                            if let Some(&(mode, _)) = choice.and_then(|i| modes.get(i))
+                                && mode != alignment
+                            {
+                                sender.send(Msg::Edit(Edit::AlignInputs(dest.clone(), mode)));
+                            }
+                        })
+                        .slot(ComboBoxSlot::Header, "Align effect delays")
                         .tooltip(
-                            "Delay faster sends to match the slowest effect path in this mix. Device and acoustic delays are separate.",
+                            "Automatic lines up copies of the same source. On matches reported effect delays even for different inputs. \
+                             Off adds no delay.",
                         ),
                 );
             }

@@ -185,24 +185,33 @@ open the tap on either cable. Live multi-player coverage used ordinary shared ap
 
 ### Aligning effect delays at a merge, 2026-11-29
 
-Each destination can save **Align effect delays** in its mix or preset. The compiler counts the processing delay to each
-audible send's selected tap, then delays the earlier sends until they match the latest. Direct subscribers to the original
-signal keep their timing. Shared voice framing counts once, including for a send that subscribes between two fused stages.
-The applied delay in frames and milliseconds comes from the accepted live graph and appears beside each connected send.
+Each destination saves its **Align effect delays** mode in its mix or preset. The compiler counts the processing delay to each
+audible send's selected tap. Direct subscribers to the original signal keep their timing. Shared voice framing counts once,
+including for a send that subscribes between two fused stages.
+The applied delay in frames and milliseconds comes from the accepted live graph. Automatic displays it beside each adjusted send.
 The offline mixer test sums two native denoisers with dry audio. Each of 8,192 stereo frames matched the expected sum on
 both cold start and live reconfiguration, including the initial fill. The independent dry output stayed bit-exact.
 
-On installed LLCables A and B under Verifier, the mixer's **Add effect** picker inserted AGC2 on one send. An independent
-WASAPI recording of B contained 19 pairs of impulses, each exactly 480 frames apart with alignment off. Enabling alignment
-with **Apply changes** produced 19 summed impulses. A separate recording on A preserved all 19 originals at their original
-level and spacing. The player and recorder reported zero underruns and gaps on all three takes. The live test uses an
-isolated mixer profile and runs with `cargo test -p llcable-mixer align_an_agc_send -- --ignored --nocapture`.
-
-Existing patches default to off. A new delay line starts with silence while its history fills. Unchanged lines retain their
-history across live edits. An aligned merge that depends on an unknown effect delay or a prior mix with differently timed
-inputs reports the offending bus and tap. Align the earlier merge first, or bypass the unreported processor. The control
+A new delay line starts with silence while its history fills. Unchanged lines retain their history across live edits. The control
 compensates delays declared by effects. Microphone distance, Windows device buffers and clock drift are separate measurements.
-External hosts can use `Router::new_with_alignment` or `GraphSpec::build_with_alignment`. The driver ABI is unchanged.
+
+**Automatic, Off and On (2026-11-30).** Automatic is the default. If a mic splits into a dry and a processed branch, then the
+branches meet again, only the faster copy waits. A music track joining the same mix stays at its own timing. Two copies of the
+same upstream mix can also be aligned. A combined mic-and-music send and a separate mic send have different origins, so Automatic
+leaves them alone. It uses the routing graph and the effects' reported delays. An unreported difference is left uncompensated.
+
+Off disables compensation at this destination. On aligns all audible sends, including independent sources, to the longest known
+effect path. If that calculation is ambiguous, On identifies the bus and tap that need attention. Rust hosts can select a mode
+per bus with `Router::new_with_alignment_modes` or `GraphSpec::build_with_alignment_modes`.
+
+The original mixer saved `false` even when the user never touched the switch. Older `false` values and missing settings now load as
+Automatic. An older `true` loads as On. New saves record the named mode so an explicit Off survives reopening or loading a preset.
+
+In the live test on installed LLCables A and B, the mixer added AGC2 on one send and started with Automatic. An independent WASAPI
+recorder on B received all 19 impulses as sums. Switching to Off while running produced 19 dry/processed pairs exactly 480 frames
+(10 ms) apart. Switching to On restored the 19 sums. A preserved all 19 original dry impulses at their original level and spacing.
+All four recordings had zero capture gaps and playback underruns. The test uses an isolated mixer profile. Run it with
+`cargo test -p llcable-mixer align_an_agc_send -- --ignored --nocapture` on idle virtual cables.
 
 ### Running the probes
 

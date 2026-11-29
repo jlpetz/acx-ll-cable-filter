@@ -1,6 +1,7 @@
 //! Direct manipulation of the same sends as the mixer. Each source has one trunk, split before or after its shared rack.
 use std::collections::BTreeMap;
 
+use llcable_control::routing::AlignmentMode;
 use windows_reactor::*;
 
 use crate::patch::{Inventory, SourceSend, Stage};
@@ -255,8 +256,12 @@ pub fn view(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                 let scope = scope.clone();
                 let dest = o.clone();
                 nodes.push(node(
-                    &if mix.is_some_and(|m| m.align_inputs) { format!("Align & mix {n} sources") } else { format!("Mix {n} sources") },
-                    "Edit the output mix",
+                    &format!("Mix {n} sources"),
+                    match mix.map(|m| m.align_inputs).unwrap_or_default() {
+                        AlignmentMode::Automatic => "Edit the output mix. Copies of the same source align automatically.",
+                        AlignmentMode::Off => "Edit the output mix. Effect delay alignment is off.",
+                        AlignmentMode::On => "Edit the output mix. Effect delays are aligned across all sends.",
+                    },
                     *x,
                     y,
                     false,

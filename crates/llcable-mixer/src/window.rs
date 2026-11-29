@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use llcable_audio::{RouteConfig, RouteStatus, Session};
+use llcable_control::routing::AlignmentMode;
 use llcable_control::{CableId, CableInfo, CaptureEffects, EndpointKind, Port};
 use monitor::{CableMonitor, Samples};
 use nf_gui::mixer_meter::{MeterMode, MeterPalette};
@@ -45,7 +46,7 @@ pub enum StageEdit {
 pub enum Edit {
     Send(String, String),
     Mute(String),
-    AlignInputs(String, bool),
+    AlignInputs(String, AlignmentMode),
     Level(String, String, i16),
     Balance(String, String, i16),
     Tap(String, String, Option<usize>),
@@ -198,12 +199,12 @@ impl Mixer {
             return None;
         }
         let mix = self.saved_patch.as_ref()?.mixes.get(output)?;
-        if !mix.align_inputs {
+        if mix.align_inputs == AlignmentMode::Off {
             return None;
         }
         let send = mix.sends.iter().position(|send| send.source == source)?;
         let dest = self.channels.outputs.iter().position(|id| id == output)?;
-        self.session.as_ref()?.send_delay_frames(dest, send)
+        self.session.as_ref()?.send_delay_frames(dest, send).filter(|&frames| frames != 0 || mix.align_inputs == AlignmentMode::On)
     }
 
     pub fn changed(&self) -> bool {
@@ -334,12 +335,12 @@ impl Mixer {
                 let m = self.settings.mixes.entry(id).or_default();
                 m.muted = !m.muted;
             }
-            Edit::AlignInputs(id, enabled) => {
+            Edit::AlignInputs(id, mode) => {
                 let Some(mix) = self.settings.mixes.get_mut(&id) else { return };
-                if mix.align_inputs == enabled {
+                if mix.align_inputs == mode {
                     return;
                 }
-                mix.align_inputs = enabled;
+                mix.align_inputs = mode;
             }
             Edit::Forget(id) => {
                 self.settings.mixes.remove(&id);
