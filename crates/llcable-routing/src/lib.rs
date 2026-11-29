@@ -96,6 +96,14 @@ pub trait PacketEffect: std::marker::Send + std::any::Any {
         false
     }
 
+    /// A larger, prepared group may take `count` running stages and their partial input packet into its reserved slots.
+    /// A successful check commits `take_prefix` to an infallible, allocation-free transfer on the audio thread.
+    fn accepts_prefix(&self, _running: &dyn PacketEffect, _count: usize) -> bool {
+        false
+    }
+
+    fn take_prefix(&mut self, _running: &mut dyn PacketEffect, _count: usize) {}
+
     /// A fused effect must make its intermediate stages available after a later live subscription.
     /// Returning true also requires `limit_stages` to preserve a shortened live prefix at the current packet position.
     fn supports_stage_taps(&self) -> bool {
@@ -118,6 +126,8 @@ pub enum Effect {
     Gain(f32),
     /// Optional trailing rack metadata. Execute only the first `n` logical stages, retaining their DSP history through live shrink.
     ActivePrefix(usize),
+    /// Trailing live-edit metadata. The prefix slots represent running stages to move into this longer prepared rack.
+    ExtendPrefix(usize),
     Duck {
         key: Tap,
         settings: Ducking,
@@ -169,10 +179,16 @@ pub struct Bus {
 }
 
 impl Bus {
+    /// A live extension reserves prefix slots for processors supplied by the running graph at activation.
+    pub fn requires_running_prefix(&self) -> bool {
+        matches!(self.effects.last(), Some(Effect::ExtendPrefix(_)))
+    }
+
     /// Ordered stages that produce audio. A retained rack can keep an inactive suffix until it is retired.
     pub fn active_effects(&self) -> &[Effect] {
         match self.effects.split_last() {
             Some((Effect::ActivePrefix(n), stages)) => &stages[..(*n).min(stages.len())],
+            Some((Effect::ExtendPrefix(_), stages)) => stages,
             _ => &self.effects,
         }
     }
@@ -208,6 +224,7 @@ pub enum RoutingError {
     UnequalFrames,
     TooManyFrames,
     IncompatibleStream,
+    MissingRunningPrefix,
     InvalidRetainedRack { old: usize, new: usize },
     EffectNeedsThreadSetup { bus: usize },
 }
@@ -225,6 +242,9 @@ impl fmt::Display for RoutingError {
             Self::UnequalFrames => f.write_str("routing inputs must have the same number of frames"),
             Self::TooManyFrames => f.write_str("routing packet exceeds the configured frame capacity"),
             Self::IncompatibleStream => f.write_str("a live edit requires the same sample rate, input count and packet capacity"),
+            Self::MissingRunningPrefix => {
+                f.write_str("this live edit needs running effects. Start a fresh plan or apply the edit to the running graph")
+            }
             Self::InvalidRetainedRack { old, new } => {
                 write!(f, "cannot retain rack {old} on bus {new}: check bus indexes, uniqueness and sidechain keys")
             }
@@ -313,6 +333,7 @@ struct ActiveBus {
     stage_packets: Vec<Option<Vec<[f32; 2]>>>,
     active: usize,
     limit: Option<usize>,
+    extend: Option<usize>,
     // A muted/no-op placeholder can declare the sidechain of a retained effect without compiling a processor.
     keys: Vec<(usize, Tap)>,
     // The opposite router's bus index during a packet-boundary edit. No allocation on the capture thread.
@@ -338,6 +359,28 @@ impl ActiveBus {
             .iter()
             .find(|g| boundary < g.end)
             .is_some_and(|g| boundary + 1 == g.end || matches!(&g.processor, Processor::Custom(_, effect) if effect.supports_stage_taps()))
+    }
+
+    fn accepts_extension(&self, from: &Self, keep: usize) -> bool {
+        // A group wholly inside the prefix moves intact. Only a group spanning the join needs to transfer internal stages.
+        from.active == keep
+            && self.effects.iter().take_while(|g| g.first < keep).zip(&from.effects).all(|(new, old)| {
+                new.first == old.first
+                    && new.end.min(keep) == old.end.min(keep)
+                    && (new.end <= keep
+                        || matches!((&new.processor, &old.processor), (Processor::Custom(_, next), Processor::Custom(_, previous))
+                            if next.accepts_prefix(previous.as_ref(), keep - new.first)))
+            })
+    }
+
+    fn take_extension(&mut self, from: &mut Self, keep: usize) {
+        for (new, old) in self.effects.iter_mut().take_while(|g| g.first < keep).zip(&mut from.effects) {
+            if new.end <= keep {
+                std::mem::swap(&mut new.processor, &mut old.processor);
+            } else if let (Processor::Custom(_, next), Processor::Custom(_, previous)) = (&mut new.processor, &mut old.processor) {
+                next.take_prefix(previous.as_mut(), keep - new.first);
+            }
+        }
     }
 
     fn set_active(&mut self, active: usize) {
@@ -378,12 +421,20 @@ impl ActiveBus {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PrefixState {
+    Ready,
+    AwaitingTransfer,
+    TransferredOut,
+}
+
 pub struct Router {
     buses: Vec<ActiveBus>,
     sample_rate: u32,
     input_count: usize,
     max_frames: usize,
     frames: usize,
+    prefix_state: PrefixState,
 }
 
 impl Router {
@@ -394,6 +445,7 @@ impl Router {
         if max_frames == 0 {
             return Err(RoutingError::InvalidCapacity);
         }
+        let prefix_state = if buses.iter().any(Bus::requires_running_prefix) { PrefixState::AwaitingTransfer } else { PrefixState::Ready };
         let mut subscribed: Vec<Vec<bool>> = buses.iter().map(|b| vec![false; b.effects.len()]).collect();
         for (bus, b) in buses.iter().enumerate() {
             for tap in b.sends.iter().map(|s| s.from).chain(b.active_effects().iter().filter_map(Effect::key)) {
@@ -411,17 +463,17 @@ impl Router {
                 Tap::Stage(i, stage) if i < bus && stage < active[i].active => Ok(()),
                 _ => Err(RoutingError::InvalidTap { bus, tap }),
             };
-            let limit = match spec.effects.last() {
-                Some(Effect::ActivePrefix(n)) => {
-                    let n = *n;
-                    spec.effects.pop();
-                    if n > spec.effects.len() {
-                        return Err(RoutingError::InvalidEffect { bus });
-                    }
-                    Some(n)
-                }
-                _ => None,
+            let (limit, extend) = match spec.effects.last() {
+                Some(Effect::ActivePrefix(n)) => (Some(*n), None),
+                Some(Effect::ExtendPrefix(n)) => (None, Some(*n)),
+                _ => (None, None),
             };
+            if limit.is_some() || extend.is_some() {
+                spec.effects.pop();
+            }
+            if limit.is_some_and(|n| n > spec.effects.len()) || extend.is_some_and(|n| n == 0 || n >= spec.effects.len()) {
+                return Err(RoutingError::InvalidEffect { bus });
+            }
             let count = limit.unwrap_or(spec.effects.len());
             let mut sends = Vec::with_capacity(spec.sends.len());
             for send in spec.sends {
@@ -459,7 +511,7 @@ impl Router {
                         Processor::Custom(Some(key), effect)
                     }
                     Effect::Observed(_, _) => unreachable!("unwrapped above"),
-                    Effect::ActivePrefix(_) => return Err(RoutingError::InvalidEffect { bus }),
+                    Effect::ActivePrefix(_) | Effect::ExtendPrefix(_) => return Err(RoutingError::InvalidEffect { bus }),
                 };
                 if let Processor::Custom(_, effect) = &processor
                     && let Some(required) = effect.required_sample_rate()
@@ -499,9 +551,9 @@ impl Router {
             } else {
                 Vec::new()
             };
-            active.push(ActiveBus { sends, effects, packet, keys, stage_packets, active: count, limit, retained_as: None });
+            active.push(ActiveBus { sends, effects, packet, keys, stage_packets, active: count, limit, extend, retained_as: None });
         }
-        Ok(Self { buses: active, sample_rate, input_count, max_frames, frames: 0 })
+        Ok(Self { buses: active, sample_rate, input_count, max_frames, frames: 0, prefix_state })
     }
 
     /// Call on the host's processing thread before entering real time. Built-in routing effects need no preparation.
@@ -517,6 +569,9 @@ impl Router {
     /// uses the replacement bus's sends. A sidechain follows its retained bus if its index moved. A malformed mapping, changed sidechain
     /// or new processor requiring thread setup refuses the whole edit. Destroy the displaced router on a control thread.
     pub fn activate_edit(&mut self, replacement: &mut Router, retained: &[(usize, usize)]) -> Result<(), RoutingError> {
+        if self.prefix_state != PrefixState::Ready || replacement.prefix_state == PrefixState::TransferredOut {
+            return Err(RoutingError::MissingRunningPrefix);
+        }
         if self.sample_rate != replacement.sample_rate
             || self.max_frames != replacement.max_frames
             || self.input_count != replacement.input_count
@@ -538,7 +593,7 @@ impl Router {
         for &(old, new) in retained {
             let from = &self.buses[old];
             let to = &replacement.buses[new];
-            let keep = to.limit.unwrap_or(from.active);
+            let keep = to.extend.or(to.limit).unwrap_or(from.active);
             let same_bus =
                 |i: usize, j: usize| self.buses[i].retained_as.unwrap_or(i) == j && replacement.buses[j].retained_as.unwrap_or(j) == i;
             let same_key = |before: Tap, after: Tap| match (before, after) {
@@ -547,23 +602,30 @@ impl Router {
                 _ => before == after,
             };
             let old_keys = &from.keys[..from.keys.partition_point(|(i, _)| *i < keep)];
-            let new_keys = &to.keys[..to.keys.partition_point(|(i, _)| *i < to.active)];
+            let new_keys = &to.keys[..to.keys.partition_point(|(i, _)| *i < to.extend.unwrap_or(to.active))];
             // Historical callers use sparse placeholders carrying just the sidechain edges. Publishing intermediate stages
             // requires full logical positions so that loop validation and the running processors describe the same prefix.
-            let positional = !to.stage_packets.is_empty() || !from.stage_packets.is_empty() || to.limit.is_some();
+            let positional = !to.stage_packets.is_empty() || !from.stage_packets.is_empty() || to.limit.is_some() || to.extend.is_some();
             let keys_match = old_keys.len() == new_keys.len()
                 && old_keys.iter().zip(new_keys).all(|((i, a), (j, b))| (!positional || i == j) && same_key(*a, *b));
             if !keys_match
-                || (positional && to.active != keep)
+                || (positional && to.extend.is_none() && to.active != keep)
+                || (to.extend.is_some() && !to.accepts_extension(from, keep))
                 || keep > from.active
                 || (keep < from.active && keep > 0 && !from.can_expose(keep - 1))
-                || to.stage_packets.iter().enumerate().any(|(i, p)| p.is_some() && (i >= keep || !from.can_expose(i)))
+                || to.stage_packets.iter().enumerate().any(|(i, p)| p.is_some() && i < keep && !from.can_expose(i))
             {
                 return Err(RoutingError::InvalidRetainedRack { old, new });
             }
         }
         for (bus, b) in replacement.buses.iter().enumerate() {
-            if b.retained_as.is_none() && !b.effects.iter().all(|g| g.processor.ready_on_thread()) {
+            if b.retained_as.is_none() && b.extend.is_some() {
+                return Err(RoutingError::InvalidEffect { bus });
+            }
+            if b.effects
+                .iter()
+                .any(|g| (b.retained_as.is_none() || b.extend.is_some_and(|keep| g.end > keep)) && !g.processor.ready_on_thread())
+            {
                 return Err(RoutingError::EffectNeedsThreadSetup { bus });
             }
         }
@@ -571,8 +633,13 @@ impl Router {
             let (old_prefix, old_tail) = self.buses.split_at_mut(old);
             let (new_prefix, new_tail) = replacement.buses.split_at_mut(new);
             let (from, to) = (&mut old_tail[0], &mut new_tail[0]);
-            let keep = to.limit.unwrap_or(from.active);
+            let keep = to.extend.or(to.limit).unwrap_or(from.active);
             from.remap_effect_keys(old_prefix, keep);
+            if to.extend.is_some() {
+                to.take_extension(from, keep);
+                to.extend = None;
+                continue;
+            }
             to.remap_effect_keys(new_prefix, to.active);
             if keep < from.active {
                 from.set_active(keep);
@@ -580,6 +647,11 @@ impl Router {
             std::mem::swap(&mut from.keys, &mut to.keys);
             std::mem::swap(&mut from.active, &mut to.active);
             std::mem::swap(&mut from.effects, &mut to.effects);
+        }
+        if replacement.prefix_state == PrefixState::AwaitingTransfer {
+            // The displaced graph owns the replacement slots; its processors now reside in the live graph.
+            self.prefix_state = PrefixState::TransferredOut;
+            replacement.prefix_state = PrefixState::Ready;
         }
         std::mem::swap(self, replacement);
         Ok(())
@@ -596,6 +668,9 @@ impl Router {
     }
 
     fn process_with<'a>(&mut self, count: usize, input: impl Fn(usize) -> Input<'a>) -> Result<(), RoutingError> {
+        if self.prefix_state != PrefixState::Ready {
+            return Err(RoutingError::MissingRunningPrefix);
+        }
         if count != self.input_count {
             return Err(RoutingError::InputCount);
         }

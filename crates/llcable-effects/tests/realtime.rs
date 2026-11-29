@@ -3,8 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use llcable_effects::{EqSettings, echo_cancellation, equalizer, gate, noise_reduction, sonora_noise_reduction};
-use llcable_routing::{Bus, Router, Send, Tap};
+use llcable_effects::{EqSettings, echo_cancellation, equalizer, gate, noise_reduction, retained_voice, sonora_noise_reduction};
+use llcable_routing::{Bus, Effect, Router, Send, Tap};
 
 struct CountAlloc;
 thread_local! { static CALLS: Cell<usize> = const { Cell::new(0) }; }
@@ -59,4 +59,59 @@ fn voice_processing_makes_no_audio_thread_allocations_or_frees_including_the_fir
         .unwrap();
         assert_eq!(count, 0, "{name} allocated or freed during processing");
     }
+}
+
+#[test]
+fn growing_trimming_and_regrowing_a_live_aec_rack_preserves_its_partial_hop_without_allocating() {
+    let build = |effects, tapped, reversed| {
+        let mut buses: Vec<_> =
+            (0..2).map(|i| Bus { sends: vec![Send::unity(Tap::Input(if reversed { 1 - i } else { i }))], effects: vec![] }).collect();
+        buses.push(Bus { sends: vec![Send::unity(Tap::Input(0))], effects });
+        if tapped {
+            buses.push(Bus { sends: vec![Send::unity(Tap::Stage(2, 0))], effects: vec![] });
+        }
+        Router::new(48_000, 128, 2, buses).unwrap()
+    };
+    let key = Tap::Bus(1);
+    let aec = || echo_cancellation(key).unwrap();
+    let grow = || build(vec![retained_voice(Some(Tap::Bus(0))), noise_reduction(), Effect::ExtendPrefix(1)], true, true);
+    let mut running = build(vec![aec()], false, false);
+    let mut reference = build(vec![aec()], false, false);
+    let mut longer = grow();
+    let mut trimmed = build(vec![retained_voice(Some(key)), Effect::Gain(1.), Effect::ActivePrefix(1)], false, false);
+    let mut regrown = grow();
+    let calls = std::thread::spawn(move || {
+        llcable_effects::prepare_voice_thread();
+        running.prepare_thread();
+        reference.prepare_thread();
+        let mut different = false;
+        let mut total_frames = 0;
+        let before = CALLS.get();
+        for i in 0..172 {
+            if let Some(edit) = match i {
+                47 => Some(&mut longer),
+                96 => Some(&mut trimmed),
+                115 => Some(&mut regrown),
+                _ => None,
+            } {
+                assert_ne!(total_frames % 480, 0);
+                running.activate_edit(edit, &[(0, 1), (1, 0), (2, 2)]).unwrap();
+            }
+            let n = [128, 37, 97][i % 3];
+            let mic = std::array::from_fn::<_, 128, _>(|s| [((s + total_frames) as f32 * 0.024).sin() * 0.31; 2]);
+            let reference_audio = std::array::from_fn::<_, 128, _>(|s| [((s + total_frames) as f32 * 0.115).cos() * 0.14; 2]);
+            let input = [&mic[..n], &reference_audio[..n]];
+            running.process_stereo(&input).unwrap();
+            reference.process_stereo(&input).unwrap();
+            let grown = (47..96).contains(&i) || i >= 115;
+            assert!(running.output(2 + usize::from(grown)) == reference.output(2), "AEC prefix changed at packet {i}");
+            different |= grown && running.output(2) != reference.output(2);
+            total_frames += n;
+        }
+        assert!(different);
+        CALLS.get() - before
+    })
+    .join()
+    .unwrap();
+    assert_eq!(calls, 0, "audio thread allocated or freed while editing or processing");
 }

@@ -20,6 +20,8 @@ path = "src/bin/acx-ll-cable.rs"
 [dependencies]
 # The tool's verify, kill-test, open and latency open the endpoints; the library itself doesn't use it.
 wasapi.workspace = true
+# The formats probe sends the same quantized bytes as the app.
+llcable-wasapi.workspace = true
 # The setup's endpoint map (acx-ll-cable migrate|add --endpoint-map): JSON.
 serde.workspace = true
 serde_json.workspace = true

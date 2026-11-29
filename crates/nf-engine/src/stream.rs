@@ -931,6 +931,9 @@ fn open_shared(
     Ok((client, fmt, autoconvert, def_hns))
 }
 
+#[cfg(all(test, feature = "live-probe"))]
+mod format_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;

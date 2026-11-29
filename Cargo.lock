@@ -318,8 +318,10 @@ dependencies = [
  "llcable-audio",
  "llcable-control",
  "llcable-effects",
+ "nf-core",
  "nf-gui",
  "nf-mem",
+ "nf-stages",
  "nf-vmic",
  "serde",
  "serde_json",
@@ -530,6 +532,7 @@ dependencies = [
 name = "nf-vmic"
 version = "0.1.0"
 dependencies = [
+ "llcable-wasapi",
  "serde",
  "serde_json",
  "wasapi",

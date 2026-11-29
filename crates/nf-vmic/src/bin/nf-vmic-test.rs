@@ -24,6 +24,7 @@
 //!   open order, and a small-period helper. A refusal is the driver's only where its RefusedCaptureOpens rose (exit 1); any
 //!   other exits 4. A float render stream can play the test signal (`--signal`), so a float capture of the microphone, which
 //!   decodes it and counts its gaps and repeats. `--check-signal` makes the capture verdict depend on bit-exact continuity.
+//! - `formats` exercises exclusive float and 24-in-32 loopback, refusal, retry and raw stereo signal integrity in both open orders.
 //! - `latency` attaches a ring, feeds it at a fill target and records the capture endpoint in the same process, timing each
 //!   frame from the feed's publication to its receipt (the host's QPC when GetBuffer returned its packet, and the frame's
 //!   device time: GetBuffer's device QPC position plus its place in the packet), and checks that its own stream read the
@@ -37,6 +38,9 @@
 //! feed and capture threads allocate nothing per block or packet once they run: their logs are sized from `--seconds` before the
 //! start.
 #![warn(clippy::undocumented_unsafe_blocks)]
+
+#[path = "nf-vmic-test/formats.rs"]
+mod formats;
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -210,6 +214,10 @@ nf-vmic-test: the driver's app-fed capture ring (TODO 19, spike check 4). Run it
       across each resume, by at least the frames between; FAIL otherwise, or for any other stamp off the grid (in the
       first run, or after the driver's first packet since a Start: listed with its offset); INCONCLUSIVE when a resume's
       step couldn't be compared, or the grid couldn't be found from the first run's notifications (too few packets).
+  nf-vmic-test formats [--path PATH] [--mic low-latency|call]
+      On an idle cable, start one exclusive endpoint, try the opposite format on its peer, and retry in the matching
+      format with the first stream still running. Run both open orders and both formats. Compare the received stereo
+      frames to the known float or PCM words, including the 24-in-32 padding and clipping limits.
   nf-vmic-test idle-test [--path PATH] [--mic low-latency|call | --device NAME]
       Start an exclusive recorder twice on a live ring. Check that samples queued before each open are discarded and new
       samples reach the recorder. Requires an idle virtual capture endpoint.
@@ -229,6 +237,7 @@ fn main() -> ExitCode {
         Some("stats") => stats(rest),
         Some("kill-test") => kill_test(rest),
         Some("open") => open(rest),
+        Some("formats") => formats::run(rest),
         Some("latency") => latency(rest),
         Some("stamps") => stamps(rest),
         Some("idle-test") => idle_test(rest),
@@ -2617,6 +2626,10 @@ impl Capture {
         let t = Instant::now();
         self.event.wait_for_event(2_000).map_err(|_| "no capture event for 2 s: is the endpoint's stream running?".to_string())?;
         self.longest_wait = self.longest_wait.max(t.elapsed());
+        self.drain_packets(&mut on_packet)
+    }
+
+    fn drain_packets(&mut self, mut on_packet: impl FnMut(&Packet<'_>)) -> Result<(), String> {
         loop {
             let (mut data, mut frames, mut flags, mut position, mut qpc) = (std::ptr::null_mut(), 0u32, 0u32, 0u64, 0u64);
             // SAFETY: a COM call on our initialised capture client; the out-pointers are locals that outlive it.
@@ -2646,9 +2659,12 @@ impl Capture {
             let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             let qpc_hns = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0).then_some(qpc);
             self.silent_packets += u64::from(silent);
-            // SAFETY: GetBuffer handed out `frames` frames at `data`, each FRAME_BYTES long (both formats' block align: two
-            // 32-bit samples), the engine's until ReleaseBuffer below; nothing writes them meanwhile.
-            let bytes = unsafe { std::slice::from_raw_parts(data, frames as usize * protocol::FRAME_BYTES as usize) };
+            let bytes = if silent {
+                &[][..]
+            } else {
+                // SAFETY: the non-silent packet contains `frames` valid frames until ReleaseBuffer. Both formats use FRAME_BYTES.
+                unsafe { std::slice::from_raw_parts(data, frames as usize * protocol::FRAME_BYTES as usize) }
+            };
             on_packet(&Packet { bytes, frames, silent, discontinuity, qpc_hns, host_qpc, position });
             // SAFETY: releases all of the packet just read; `bytes` isn't used past here.
             unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|e| format!("ReleaseBuffer returned {}", hresult::name(e.code())))?;
@@ -2709,6 +2725,18 @@ impl Render {
     /// stream's whole buffer (its period), a shared one's free space. A failure names its call (a refusal, where it is the
     /// fill before the start).
     fn fill(&mut self) -> Result<(), Refusal> {
+        let mut signal = self.signal;
+        self.fill_with(signal.as_mut().map(|first| {
+            move |bytes: &mut [u8]| {
+                write_signal(bytes, *first);
+                *first += (bytes.len() / protocol::FRAME_BYTES as usize) as u64;
+            }
+        }))?;
+        self.signal = signal;
+        Ok(())
+    }
+
+    fn fill_with(&mut self, write: Option<impl FnOnce(&mut [u8])>) -> Result<(), Refusal> {
         let o = &self.opened;
         let free = if o.exclusive {
             o.buffer_frames
@@ -2720,13 +2748,11 @@ impl Render {
         }
         // SAFETY: a COM call on our initialised render client, for no more than the free frames.
         let data = unsafe { self.render.GetBuffer(free) }.map_err(|e| Refusal::com("GetBuffer", &e))?;
-        let flags = match self.signal {
-            Some(first) => {
-                // SAFETY: GetBuffer handed out `free` frames at `data` for us to write until ReleaseBuffer, and a float stereo
-                // frame (the only format --signal opens) is FRAME_BYTES bytes.
+        let flags = match write {
+            Some(write) => {
+                // SAFETY: GetBuffer hands out `free` writable frames until ReleaseBuffer. Both formats use FRAME_BYTES per frame.
                 let bytes = unsafe { std::slice::from_raw_parts_mut(data, free as usize * protocol::FRAME_BYTES as usize) };
-                write_signal(bytes, first);
-                self.signal = Some(first + u64::from(free));
+                write(bytes);
                 0
             }
             // Marked silent: the engine treats the frames as silence, so nothing is written.

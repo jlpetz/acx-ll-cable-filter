@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clock::{Follower, Frame};
-use llcable_routing::{Bus, Router};
+use llcable_routing::{Bus, Router, RoutingError};
 pub use llcable_sdk::CableId;
 use llcable_wasapi::sched::{Com, Mmcss, MmcssPriority};
 use llcable_wasapi::{Capture, Packet};
@@ -142,6 +142,9 @@ impl Session {
     pub fn start_with_paused(config: RouteConfig, init: fn(), paused: &[CableId]) -> Result<Self, String> {
         if !(1..=MAX_SOURCES).contains(&config.inputs.len()) {
             return Err(format!("Select between 1 and {MAX_SOURCES} recording sources."));
+        }
+        if config.buses.iter().any(Bus::requires_running_prefix) {
+            return Err(RoutingError::MissingRunningPrefix.to_string());
         }
         let state = Arc::new(State {
             inputs: (0..config.inputs.len()).map(|_| Meter::default()).collect(),
@@ -355,4 +358,24 @@ fn run(
         source.capture.stop();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use llcable_routing::Effect;
+
+    use super::*;
+
+    #[test]
+    fn cold_start_refuses_a_live_prefix_before_endpoint_discovery_or_worker_initialization() {
+        let config = RouteConfig {
+            inputs: vec!["absent endpoint".into()],
+            cables: vec![],
+            output_buses: vec![],
+            playback: vec![],
+            buses: vec![Bus { sends: vec![], effects: vec![Effect::Gain(1.), Effect::Gain(1.), Effect::ExtendPrefix(1)] }],
+        };
+        let result = Session::start_with_initializer(config, || panic!("cold-booted a live plan"));
+        assert_eq!(result.err(), Some(RoutingError::MissingRunningPrefix.to_string()));
+    }
 }

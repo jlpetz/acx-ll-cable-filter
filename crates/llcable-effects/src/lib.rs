@@ -46,13 +46,13 @@ struct VoiceStage {
     mic_dither: Option<Dither>,
     meter: Option<StageMeter>,
     // Retain the clean result until the next hop. A mid-hop subscriber immediately sees the same phase as the final output.
-    output: Block,
+    output: Box<Block>,
 }
 
 struct Voice {
     stages: Vec<VoiceStage>,
     active_stages: usize,
-    input: Block,
+    input: Box<Block>,
     cursor: usize,
 }
 
@@ -62,9 +62,9 @@ impl Voice {
             model: Box::new(model),
             mic_dither: mic_dither.then(|| Dither::new(0x2545_F491)),
             meter: None,
-            output: [0.; BLOCK],
+            output: Box::new([0.; BLOCK]),
         };
-        Self { stages: vec![stage], active_stages: 1, input: [0.0; BLOCK], cursor: 0 }
+        Self { stages: vec![stage], active_stages: 1, input: Box::new([0.0; BLOCK]), cursor: 0 }
     }
 
     fn effect(model: impl VoiceModel + 'static) -> Effect {
@@ -81,7 +81,7 @@ impl Voice {
                 if let Some(previous) = previous {
                     self.input.copy_from_slice(previous);
                 }
-                dither.apply(&mut self.input, 1e-9);
+                dither.apply(&mut self.input[..], 1e-9);
                 &self.input
             } else {
                 previous.unwrap_or(&self.input)
@@ -154,6 +154,17 @@ impl PacketEffect for Voice {
         }
     }
 
+    fn accepts_prefix(&self, running: &dyn PacketEffect, count: usize) -> bool {
+        count < self.active_stages && (running as &dyn std::any::Any).downcast_ref::<Self>().is_some_and(|old| old.active_stages == count)
+    }
+
+    fn take_prefix(&mut self, running: &mut dyn PacketEffect, count: usize) {
+        let old = (running as &mut dyn std::any::Any).downcast_mut::<Self>().expect("validated voice prefix");
+        self.stages[..count].swap_with_slice(&mut old.stages[..count]);
+        std::mem::swap(&mut self.input, &mut old.input);
+        std::mem::swap(&mut self.cursor, &mut old.cursor);
+    }
+
     fn process(&mut self, frames: &mut [[f32; 2]], key: Option<Input<'_>>) {
         self.process_packet(frames, key, |_, _, _| {});
     }
@@ -174,6 +185,22 @@ impl PacketEffect for Voice {
                 output(i, offset, &stage.output[span.clone()]);
             }
         });
+    }
+}
+
+/// Reserve a stage in a live extension without opening a second plugin or initializing a copy of a learned model.
+/// The running stage replaces this slot when `Router::activate_edit` commits the corresponding `Effect::ExtendPrefix`.
+pub fn retained_voice(key: Option<Tap>) -> Effect {
+    struct Passthrough;
+    impl VoiceModel for Passthrough {
+        fn process(&mut self, input: &Block, out: &mut Block) {
+            out.copy_from_slice(input);
+        }
+    }
+    let effect = Box::new(Voice::new(Passthrough, false));
+    match key {
+        Some(key) => Effect::Sidechain { key, effect },
+        None => Effect::Custom(effect),
     }
 }
 

@@ -56,6 +56,10 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Self; 8] = [Self::Gain, Self::Equalizer, Self::Rnnoise, Self::Sonora, Self::Gate, Self::Duck, Self::Aec, Self::Clap];
 
+    fn uses_voice_adapter(self) -> bool {
+        matches!(self, Self::Aec | Self::Rnnoise | Self::Sonora | Self::Clap)
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Gain => "Gain",
@@ -261,14 +265,14 @@ struct RackEffects {
 }
 
 impl RackEffects {
-    fn reusable_as(&self, next: &Self, retained: &[(usize, usize)], may_shorten: bool) -> bool {
+    fn reusable_as(&self, next: &Self, retained: &[(usize, usize)], may_resize: bool) -> bool {
         self.muted == next.muted
-            && (self.stages.len() == next.stages.len() || may_shorten && self.stages.len() > next.stages.len())
+            && (self.stages.len() == next.stages.len() || may_resize && !self.stages.is_empty())
             && self.stages.iter().zip(&next.stages).all(|((old, old_key), (new, new_key))| {
+                let same_bus = |i, j| retained.iter().find(|&&(from, to)| from == i || to == j).map_or(i == j, |&pair| pair == (i, j));
                 let same_key = match (*old_key, *new_key) {
-                    (Some(Tap::Bus(i)), Some(Tap::Bus(j))) => {
-                        retained.iter().find(|&&(from, to)| from == i || to == j).map_or(i == j, |&pair| pair == (i, j))
-                    }
+                    (Some(Tap::Bus(i)), Some(Tap::Bus(j))) => same_bus(i, j),
+                    (Some(Tap::Stage(i, a)), Some(Tap::Stage(j, b))) => a == b && same_bus(i, j),
                     _ => old_key == new_key,
                 };
                 old == new && same_key
@@ -436,22 +440,38 @@ impl PlannedBus {
             && rack.effects.reusable_as(&self.effects, retained, matches!(self.id, RackId::Source(..)))
         {
             retained.push((rack.bus, bus));
-            width = rack.width;
-            // The live router owns the processors. Keep their logical stage indexes and active sidechains in this sparse plan.
-            for (_, key) in &self.effects.stages {
-                effects.push(match *key {
-                    Some(key) => Effect::Duck { key, settings: Ducking { attenuation_db: 0.0, ..Ducking::default() } },
-                    None => Effect::Gain(1.0),
-                });
+            let keep = active.min(rack.effects.stages.len());
+            let growing = active > keep;
+            let old_meters = &old.meters[rack.meters.clone()];
+            for (i, ((stage, key), label)) in self.effects.stages.iter().zip(self.labels).enumerate() {
+                let (effect, meter) = if i >= keep {
+                    build_effect(stage, *key)?.observe()
+                } else {
+                    // A growing rack reserves compatible group slots; a reused rack only needs its original sidechain edges.
+                    let slot = if growing && stage.kind.uses_voice_adapter() {
+                        llcable_effects::retained_voice(*key)
+                    } else if let Some(key) = *key {
+                        Effect::Duck { key, settings: Ducking { attenuation_db: 0.0, ..Ducking::default() } }
+                    } else {
+                        Effect::Gain(1.0)
+                    };
+                    (slot, old_meters[i].1.clone())
+                };
+                effects.push(effect);
+                channels.meters.push((label, meter));
             }
             if self.effects.muted {
                 effects.push(Effect::Gain(1.0));
             }
-            if active < width {
-                effects.resize_with(width, || Effect::Gain(1.0));
-                effects.push(Effect::ActivePrefix(active));
+            if growing {
+                effects.push(Effect::ExtendPrefix(keep));
+            } else {
+                width = rack.width;
+                if active < width {
+                    effects.resize_with(width, || Effect::Gain(1.0));
+                    effects.push(Effect::ActivePrefix(active));
+                }
             }
-            channels.meters.extend(self.labels.into_iter().zip(old.meters[rack.meters.clone()].iter().map(|(_, meter)| meter.clone())));
         } else {
             for ((stage, key), label) in self.effects.stages.iter().zip(self.labels) {
                 let (effect, meter) = build_effect(stage, *key)?.observe();
@@ -495,10 +515,21 @@ fn source_segments(settings: &Settings, inventory: &Inventory, previous: Option<
     depths
         .into_iter()
         .map(|(id, depth)| {
-            // A source that is already running can grow a new tail without replacing its warmed prefix. Subscriber taps
-            // inside an existing segment use its intermediate audio; they do not introduce new processing boundaries.
+            // A compatible new voice tail takes its running prefix into one adapter. Keep other existing processing boundaries.
             let mut cuts: BTreeSet<_> =
                 previous.and_then(|p| p.source_cuts.get(id)).into_iter().flat_map(|c| c.range(..depth).copied()).collect();
+            if let Some(&old_end) = previous.and_then(|p| p.source_cuts.get(id)).and_then(|c| c.last())
+                && old_end < depth
+            {
+                let stages = &settings.source_effects[id];
+                let before = stages[..old_end].iter().rev().find(|s| s.enabled);
+                let after = stages[old_end..depth].iter().find(|s| s.enabled);
+                if before.is_some_and(|s| s.kind.uses_voice_adapter())
+                    && after.is_some_and(|s| s.kind.uses_voice_adapter() && s.kind != Kind::Aec)
+                {
+                    cuts.remove(&old_end);
+                }
+            }
             cuts.insert(depth);
             for (i, stage) in settings.source_effects[id][..depth].iter().enumerate().skip(1) {
                 if stage.enabled
@@ -671,6 +702,9 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     }
     result
 }
+
+#[cfg(test)]
+mod latency_tests;
 
 #[cfg(test)]
 mod tests {

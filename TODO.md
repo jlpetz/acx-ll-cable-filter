@@ -99,7 +99,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - **Requirement:** every audio thread (capture, DSP, render, inference worker) registers with MMCSS "Pro Audio" (`AvSetMmThreadCharacteristicsW`). MMCSS gives it priority 23-26 (High category; `SystemResponsiveness` keeps 20% for others) and tags it Deadline QoS. Without the tag, a minimised or occluded window puts the process at Low QoS. MMCSS priority also weighs foreground state, so check dropouts with the window minimised in phase 1.
 - Threads are joined by SPSC rings; no allocation or locks on audio threads; device-change rebuilds on a control thread.
 - The output target (one period + one block + margin) now starts at 14 ms with the exclusive output and walks down with the adaptive target (6.8 ms on the cables, #13).
-**Next**: dropouts with the window minimised and a long soak; real hardware's delivery (#21).
+**Next**: after the next Reactor release, check for dropouts with the window minimised and run the soak (owner, 2026-11-29). Real-hardware delivery is in TODO 21.
 **Detail**: `doc/todo/8-audio-io.md`
 
 ---
@@ -140,7 +140,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ### 12. [dsp] Input level meter
 **Priority**: Medium (phase 1) | **Status**: the settings window and CLI show input and output peak/RMS. The window has a resettable input clip indicator, gain reduction, speech probability and a meter toggle.
 - The window reads live levels at about 20 Hz with meters enabled. Closing it stops the current engine.
-**Next**: check the clip indication on a real microphone. Automatic meter pausing while minimised remains open with TODO 15.
+**Next**: check the clip indication on a real microphone. The owner deferred automatic meter pausing while minimised until after the next Reactor release, alongside TODO 8.
 **Detail**: `doc/todo/11-floor-gate-meter.md`
 
 ---
@@ -217,7 +217,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - Microsoft documents attestation for testing and HLK/WHCP for retail Windows Update. Confirm the production signing path before public release (TODO 23). The dev VM uses test signing.
 - Base (study 2026-10-28): Microsoft's ACX AudioCodec sample (MS-PL), cut down, borrowing microsoft/low-latency-audio's (MIT) packet-size code and shared-buffer handling; SimpleAudioSample is the fallback. Drafts of a request to Microsoft are in the detail file, for the owner to post.
 - Dev box toolchain (owner, 2026-10-28): Visual Studio 2026 (C++, Spectre libraries, WDK extension), WDK and SDK 10.0.28000 (ACX 1.1, KMDF 1.35). VB-CABLE 3.3.1.7 loads on Server 2025.
-- The spike (the VM, 2026-11-20 to 22): checks 1-7 passed. float32 then 24-in-32 on both endpoints; the app-fed ring (`nf_vmic.h`, `crates/nf-vmic`) bit-exact into shared and exclusive recordings, two capture streams at once, a counted one-time skip at a reader handoff (the owner: keep it); hour soaks at 128 and 96 frames with no timer glitch; Driver Verifier clean after one fix to the sample's removal path (1a0353d). Open: forced PCM, mixed formats, physical Windows 11.
+- The VM spike passed checks 1–7, including bit-exact ring capture, concurrent recorders, counted handoff skips, hour soaks at 128 and 96 frames, and Verifier after the removal fix (1a0353d). Exclusive float32 and 24-in-32 loopback now pass bit-exactly on both outputs, including mismatch retries and the app's PCM fallback. Shared device-format changes and physical Windows 11 remain open.
 - Latency (2026-11-23): speakers to mic by the device stamps 1.91 ms, Call Microphone 1.62, VB-CABLE 50-62; the ring to the recorder in the spike file's table.
 - Under Verifier, A recorded bit-exactly through B's disable/enable and removal/re-add. All three IDs survived disable and changed on uninstall. Both replacement microphones opened by CableId and role (6a9cc7e, ed38955).
 - Windows Sound on the dev box shows `LLCable-<label> In`, `Out` and `Out-5ms` with directional icons. An in-place package update also changed the Windows endpoint IDs. The per-cable design records the upgrade and audio checks.
@@ -257,7 +257,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ---
 
 ### 24. [engine] Routing graph: split and merge feeds (groundwork for a mixer)
-**Priority**: High | **Status**: reusable packet graph and live WinUI mixer built. Verified stereo fan-out, two-source mixing, simultaneous external playback, live destination and rack edits, and per-cable pause and recovery. Adding or removing a destination kept its sibling's full clip bit-exact in both A/B orders. A mid-chain subscriber preserved the running AEC3 and RNNoise outputs in the offline comparison.
+**Priority**: High | **Status**: reusable packet graph and live WinUI mixer built. Verified stereo fan-out, two-source mixing, independent playback, live destination and rack edits, and per-cable recovery. Destination edits kept the sibling's clip bit-exact in both A/B orders. Adding RNNoise after a running source AEC3 now matches cold-start latency while the AEC-only output stays bit-exact.
 - The graph runs shared stages once and splits, sums, balances and ducks native packets. Consecutive compatible speech stages share a 480-frame buffer. Direct branches keep the source clock. Independent WASAPI sinks have their own bounded queue.
 - The owner chose mono and stereo for the first routing implementation. Preserve left and right on stereo routes. Surround is a later feature.
 - The cables use the same QPC time base. A split can write each ring in one pass. Each reader keeps its own packet timing and headroom. External clocks need drift control and heavy stages get a worker with a deadline.

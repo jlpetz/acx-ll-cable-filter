@@ -58,6 +58,43 @@ fn tapping_a_running_stage_keeps_the_input_clock_and_follows_exact_logical_posit
 }
 
 #[test]
+fn extending_a_rack_moves_a_keyed_processor_with_its_source_and_refuses_an_invalid_prefix_atomically() {
+    let key = |bus| Effect::Duck { key: Tap::Bus(bus), settings: Ducking { hold_ms: 0., ..Ducking::default() } };
+    let original = || vec![rack(0, vec![]), rack(1, vec![key(0)])];
+    let grown = || {
+        vec![rack(1, vec![]), rack(0, vec![]), rack(1, vec![key(1), Effect::Gain(0.25), Effect::ExtendPrefix(1)]), Bus {
+            sends: vec![Send::unity(Tap::Stage(2, 0))],
+            effects: vec![],
+        }]
+    };
+    let mut running = Router::new(48_000, 128, 2, original()).unwrap();
+    let mut uninterrupted = Router::new(48_000, 128, 2, original()).unwrap();
+    let inputs = [&[[0.8; 2]; 128][..], &[[0.17, -0.33]; 128][..]];
+    for _ in 0..20 {
+        running.process_stereo(&inputs).unwrap();
+        uninterrupted.process_stereo(&inputs).unwrap();
+    }
+    let mut next = Router::new(48_000, 128, 2, grown()).unwrap();
+    let mut independent = Router::new(48_000, 128, 2, original()).unwrap();
+    assert_eq!(next.process_stereo(&inputs), Err(RoutingError::MissingRunningPrefix));
+    assert_eq!(next.activate_edit(&mut independent, &[]), Err(RoutingError::MissingRunningPrefix));
+    assert_eq!(running.activate_edit(&mut next, &[(0, 1)]), Err(RoutingError::InvalidEffect { bus: 2 }));
+    assert_eq!(running.activate_edit(&mut next, &[(0, 0), (1, 2)]), Err(RoutingError::InvalidRetainedRack { old: 1, new: 2 }));
+    assert_eq!(next.process_stereo(&inputs), Err(RoutingError::MissingRunningPrefix));
+    running.activate_edit(&mut next, &[(0, 1), (1, 2)]).unwrap();
+    assert_eq!(next.process_stereo(&inputs), Err(RoutingError::MissingRunningPrefix));
+    assert_eq!(next.activate_edit(&mut independent, &[]), Err(RoutingError::MissingRunningPrefix));
+    assert_eq!(independent.activate_edit(&mut next, &[]), Err(RoutingError::MissingRunningPrefix));
+    let inputs = [&[[0.; 2]; 128][..], inputs[1]];
+    running.process_stereo(&inputs).unwrap();
+    uninterrupted.process_stereo(&inputs).unwrap();
+    assert_eq!(running.output(3), uninterrupted.output(1));
+    for (wet, dry) in running.output(2).unwrap().iter().zip(uninterrupted.output(1).unwrap()) {
+        assert_eq!(*wet, dry.map(|x| x * 0.25));
+    }
+}
+
+#[test]
 fn source_bounds_cycles_and_invalid_controls_fail_at_build_time() {
     for (source, expected) in [
         (Tap::Input(1), RoutingError::InvalidTap { bus: 0, tap: Tap::Input(1) }),

@@ -84,10 +84,17 @@ uninterrupted reference sample-for-sample, and the intermediate audio matched a 
 allocation test covered the tapped pair from its first packet. Both branches use the same 480-frame adapter for those
 running stages.
 
-If a live edit extends a previously shorter voice rack with another block-based model, the original branch keeps its
-packet phase. The new tail can use a second adapter, adding 480 frames (10 ms at 48 kHz) on that branch. Starting the
-finished patch together lets compatible stages share one adapter. Removing the last subscriber from a tail stops its
-processing. A retired model's memory, and an idle CLAP helper if present, can remain until the rack is released.
+**Extending a running source chain, 2026-11-29.** A subscribed after AEC3. During a partially filled block, the mixer
+appended RNNoise and added B after it. GCC-PHAT measured speech arrival through the actual mixer plan and packet
+processor at 48 kHz. Before the fix B lagged the input by 1,869.99 frames after the edit, versus 1,390.02 frames on
+a cold start. Both now measure 1,390.02 frames (28.96 ms). All 96,000 stereo frames on A were bit-identical to the
+uninterrupted reference, including the edit. The measurement uses deterministic input and excludes Windows endpoint
+scheduling. B was measured after its new denoiser had half a second to settle.
+
+The new model joins the existing source chain's 480-frame adapter. AEC keeps its learned state, partially filled
+input and position in the current block. The newly added model starts with fresh state. Per-send and per-output
+effects keep their separate racks. Removing the last subscriber from a tail stops its processing. A retired model's
+memory, and an idle CLAP helper if present, can remain until the rack is released.
 
 ### Running the probes
 
@@ -111,6 +118,7 @@ cargo build --release -p nf-vmic --bin acx-ll-cable
 # Include a WASAPI output. $externalPlayback and $externalCapture are the playback and recording ends of the other virtual pair.
 & .\target\release\examples\branch_probe.exe destinations $capture $playback A B 20 $externalPlayback $externalCapture
 cargo test -p llcable-mixer apply_wiring_edits_on_installed_cables -- --ignored --nocapture
+cargo test -p llcable-mixer adding_rnnoise_after_running_aec -- --nocapture
 ```
 
 ## The owner's intent (2026-11-26)
