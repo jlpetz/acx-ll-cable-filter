@@ -85,6 +85,10 @@ struct Equalizer {
 }
 
 impl PacketEffect for Equalizer {
+    fn latency_frames(&self, stage: usize) -> Option<usize> {
+        (stage == 0).then_some(0)
+    }
+
     fn ready_on_thread(&self) -> bool {
         true
     }

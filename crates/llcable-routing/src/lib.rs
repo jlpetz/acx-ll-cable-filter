@@ -6,12 +6,14 @@
 //! accept varying packet lengths, use borrowed data, and perform no I/O, locking or allocation. The host aligns sources to a
 //! common sample clock and writes the desired [`Router::output`] slices to devices. One input or bus can supply many destinations.
 
+mod alignment;
 mod duck;
 mod meter;
 
 use std::error::Error;
 use std::fmt;
 
+use alignment::{DelayLine, Timing};
 use duck::Ducker;
 pub use duck::Ducking;
 pub use meter::{StageMeter, StageReading};
@@ -63,14 +65,26 @@ pub struct GraphSpec {
 impl GraphSpec {
     /// Compile a stored patch for this stream; indexes in `buses` remain the indexes of the output packets.
     pub fn build(&self, sample_rate: u32, max_frames: usize) -> Result<Router, RoutingError> {
+        self.build_with_alignment(sample_rate, max_frames, &[])
+    }
+
+    /// Build a stored patch with the per-bus merge policy described by [`Router::new_with_alignment`].
+    pub fn build_with_alignment(&self, sample_rate: u32, max_frames: usize, align_inputs: &[bool]) -> Result<Router, RoutingError> {
         let buses = self.buses.iter().map(|bus| Bus { sends: bus.sends.clone(), effects: bus.effects.iter().map(Effect::from).collect() });
-        Router::new(sample_rate, max_frames, self.input_count, buses.collect())
+        Router::new_with_alignment(sample_rate, max_frames, self.input_count, buses.collect(), align_inputs)
     }
 }
 
 /// A caller-supplied packet effect. The host must prepare it before compiling the graph. `process` runs on the audio thread:
 /// bounded work, no allocations, locks or blocking. Each instance sees the preceding stage's output.
 pub trait PacketEffect: std::marker::Send + std::any::Any {
+    /// Fixed signal delay, in frames, from the group's input through its zero-based logical `stage`. Include any shared
+    /// packet framing exactly once. Leave this unknown for external or adaptive processors without a fixed delay. A retained
+    /// processor can be queried when activating a prepared edit, so return cached metadata without allocating, locking or doing I/O.
+    fn latency_frames(&self, _stage: usize) -> Option<usize> {
+        None
+    }
+
     /// Some voice processors operate only at one rate. The router verifies this before the first packet.
     fn required_sample_rate(&self) -> Option<u32> {
         None
@@ -142,6 +156,15 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// Declared signal delay for this individual stage before the router groups compatible processors.
+    pub fn latency_frames(&self) -> Option<usize> {
+        match self {
+            Self::Custom(effect) | Self::Sidechain { effect, .. } => effect.latency_frames(0),
+            Self::Observed(inner, _) => inner.latency_frames(),
+            _ => Some(0),
+        }
+    }
+
     /// Attach a UI-readable meter during graph construction. Only this stage pays for the requested observations.
     pub fn observe(self) -> (Self, StageMeter) {
         if let Self::Observed(_, meter) = &self {
@@ -218,6 +241,8 @@ pub enum RoutingError {
     InvalidSampleRate,
     InvalidSend { bus: usize },
     InvalidEffect { bus: usize },
+    AlignmentBusCount,
+    UnknownPathDelay { bus: usize, tap: Tap },
     EffectSampleRate { bus: usize, required: u32 },
     InvalidTap { bus: usize, tap: Tap },
     InputCount,
@@ -236,6 +261,12 @@ impl fmt::Display for RoutingError {
             Self::InvalidSampleRate => f.write_str("routing sample rate must be positive"),
             Self::InvalidSend { bus } => write!(f, "bus {bus} has an invalid send gain or pan"),
             Self::InvalidEffect { bus } => write!(f, "bus {bus} has invalid effect parameters"),
+            Self::AlignmentBusCount => f.write_str("supply one input alignment setting per bus, or an empty list"),
+            Self::UnknownPathDelay { bus, tap } => write!(
+                f,
+                "cannot align bus {bus}: {tap:?} has unknown processing delay or combines unaligned paths. \
+                 Disable alignment here, or align the upstream mix and use effects with a known delay."
+            ),
             Self::EffectSampleRate { bus, required } => write!(f, "an effect on bus {bus} requires {required} Hz"),
             Self::InvalidTap { bus, tap } => write!(f, "bus {bus} references unavailable {tap:?}"),
             Self::InputCount => f.write_str("routing input count does not match the configured sources"),
@@ -260,6 +291,8 @@ impl Error for RoutingError {}
 struct SendMix {
     from: Tap,
     channels: [f32; 2],
+    configured_index: usize,
+    delay: Option<usize>,
 }
 
 enum Processor {
@@ -271,6 +304,14 @@ enum Processor {
 }
 
 impl Processor {
+    fn latency_frames(&self, stage: usize) -> Option<usize> {
+        match self {
+            Self::Custom(_, effect) => effect.latency_frames(stage),
+            Self::Observed(inner, _) => inner.latency_frames(stage),
+            _ => Some(0),
+        }
+    }
+
     fn key_mut(&mut self) -> Option<&mut Tap> {
         match self {
             Self::Duck(key, _) | Self::Custom(Some(key), _) => Some(key),
@@ -328,6 +369,9 @@ struct Group {
 
 struct ActiveBus {
     sends: Vec<SendMix>,
+    send_count: usize,
+    new_delays: std::ops::Range<usize>,
+    timing: Timing,
     effects: Vec<Group>,
     packet: Vec<[f32; 2]>,
     stage_packets: Vec<Option<Vec<[f32; 2]>>>,
@@ -430,6 +474,7 @@ enum PrefixState {
 
 pub struct Router {
     buses: Vec<ActiveBus>,
+    delays: Vec<DelayLine>,
     sample_rate: u32,
     input_count: usize,
     max_frames: usize,
@@ -439,12 +484,26 @@ pub struct Router {
 
 impl Router {
     pub fn new(sample_rate: u32, max_frames: usize, input_count: usize, buses: Vec<Bus>) -> Result<Self, RoutingError> {
+        Self::new_with_alignment(sample_rate, max_frames, input_count, buses, &[])
+    }
+
+    /// Opt into software delay compensation at individual merges. `align_inputs` follows bus order, or can be empty for all off.
+    /// Graph inputs already share a source timeline. Device latency, effect sidechain timing, and acoustic propagation are external.
+    /// An enabled merge requires a single known algorithmic delay for each audible send. A single feed needs no compensation.
+    pub fn new_with_alignment(
+        sample_rate: u32, max_frames: usize, input_count: usize, buses: Vec<Bus>, align_inputs: &[bool],
+    ) -> Result<Self, RoutingError> {
         if sample_rate == 0 {
             return Err(RoutingError::InvalidSampleRate);
         }
         if max_frames == 0 {
             return Err(RoutingError::InvalidCapacity);
         }
+        if !align_inputs.is_empty() && align_inputs.len() != buses.len() {
+            return Err(RoutingError::AlignmentBusCount);
+        }
+        let timing_needs = alignment::required_taps(&buses, align_inputs);
+        let mut delays = Vec::new();
         let prefix_state = if buses.iter().any(Bus::requires_running_prefix) { PrefixState::AwaitingTransfer } else { PrefixState::Ready };
         let mut subscribed: Vec<Vec<bool>> = buses.iter().map(|b| vec![false; b.effects.len()]).collect();
         for (bus, b) in buses.iter().enumerate() {
@@ -475,8 +534,9 @@ impl Router {
                 return Err(RoutingError::InvalidEffect { bus });
             }
             let count = limit.unwrap_or(spec.effects.len());
+            let send_count = spec.sends.len();
             let mut sends = Vec::with_capacity(spec.sends.len());
-            for send in spec.sends {
+            for (configured_index, send) in spec.sends.into_iter().enumerate() {
                 check(send.from)?;
                 if !(-1.0..=1.0).contains(&send.pan) || !send.gain.is_finite() {
                     return Err(RoutingError::InvalidSend { bus });
@@ -485,6 +545,8 @@ impl Router {
                     sends.push(SendMix {
                         from: send.from,
                         channels: [send.gain * (1.0 - send.pan.max(0.0)), send.gain * (1.0 + send.pan.min(0.0))],
+                        configured_index,
+                        delay: None,
                     });
                 }
             }
@@ -551,9 +613,27 @@ impl Router {
             } else {
                 Vec::new()
             };
-            active.push(ActiveBus { sends, effects, packet, keys, stage_packets, active: count, limit, extend, retained_as: None });
+            let start = delays.len();
+            let need = timing_needs.get(bus).copied().unwrap_or_default();
+            let input_delay =
+                alignment::prepare_sends(bus, align_inputs.get(bus) == Some(&true), need, &mut sends, &active, &mut delays, max_frames)?;
+            let timing = Timing::build(input_delay, need, &effects, count);
+            active.push(ActiveBus {
+                sends,
+                send_count,
+                effects,
+                packet,
+                keys,
+                stage_packets,
+                new_delays: start..delays.len(),
+                timing,
+                active: count,
+                limit,
+                extend,
+                retained_as: None,
+            });
         }
-        Ok(Self { buses: active, sample_rate, input_count, max_frames, frames: 0, prefix_state })
+        Ok(Self { buses: active, delays, sample_rate, input_count, max_frames, frames: 0, prefix_state })
     }
 
     /// Call on the host's processing thread before entering real time. Built-in routing effects need no preparation.
@@ -609,6 +689,7 @@ impl Router {
             let keys_match = old_keys.len() == new_keys.len()
                 && old_keys.iter().zip(new_keys).all(|((i, a), (j, b))| (!positional || i == j) && same_key(*a, *b));
             if !keys_match
+                || !to.timing.matches_retained(&from.effects, keep)
                 || (positional && to.extend.is_none() && to.active != keep)
                 || (to.extend.is_some() && !to.accepts_extension(from, keep))
                 || keep > from.active
@@ -627,6 +708,26 @@ impl Router {
                 .any(|g| (b.retained_as.is_none() || b.extend.is_some_and(|keep| g.end > keep)) && !g.processor.ready_on_thread())
             {
                 return Err(RoutingError::EffectNeedsThreadSetup { bus });
+            }
+        }
+        for next in &mut replacement.delays {
+            let from = match next.from {
+                Tap::Input(_) => Some(next.from),
+                Tap::Bus(bus) | Tap::Stage(bus, _) => {
+                    let to = &replacement.buses[bus];
+                    to.retained_as.and_then(|old| {
+                        let old_count = self.buses[old].active;
+                        let keep = to.extend.or(to.limit).unwrap_or(old_count);
+                        match next.from {
+                            Tap::Stage(_, stage) if stage < keep => Some(Tap::Stage(old, stage)),
+                            Tap::Bus(_) if to.extend.is_none() && keep == old_count => Some(Tap::Bus(old)),
+                            _ => None,
+                        }
+                    })
+                }
+            };
+            if let Some(previous) = self.delays.iter_mut().find(|line| Some(line.from) == from && line.frames() == next.frames()) {
+                next.carry_history(previous);
             }
         }
         for &(old, new) in retained {
@@ -692,10 +793,17 @@ impl Router {
                 }
             };
             let out = &mut bus.packet[..frames];
+            for line in &mut self.delays[bus.new_delays.clone()] {
+                line.process(read(line.from));
+            }
+            let read_send = |send: &SendMix| match send.delay {
+                Some(i) => Input::Stereo(&self.delays[i].packet[..frames]),
+                None => read(send.from),
+            };
             if let Some((first, others)) = bus.sends.split_first() {
-                mix::<false>(out, read(first.from), first.channels);
+                mix::<false>(out, read_send(first), first.channels);
                 for send in others {
-                    mix::<true>(out, read(send.from), send.channels);
+                    mix::<true>(out, read_send(send), send.channels);
                 }
             } else {
                 out.fill([0.0; 2]);
@@ -709,6 +817,13 @@ impl Router {
     /// Frames for the last successful packet, in graph order. An intermediate bus is available to the caller too.
     pub fn output(&self, bus: usize) -> Option<&[[f32; 2]]> {
         self.buses.get(bus).map(|b| &b.packet[..self.frames])
+    }
+
+    /// Actual software compensation for this send, in configured order (including muted sends). Zero is the ordinary dry path.
+    pub fn send_delay_frames(&self, bus: usize, send: usize) -> Option<usize> {
+        let b = self.buses.get(bus)?;
+        (send < b.send_count)
+            .then(|| b.sends.iter().find(|s| s.configured_index == send).and_then(|s| s.delay).map_or(0, |i| self.delays[i].frames()))
     }
 }
 

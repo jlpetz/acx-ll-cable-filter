@@ -71,6 +71,7 @@ fn main() -> Result<(), String> {
         .map(|gain| Bus { sends: (0..inputs.len()).map(|i| Send { from: Tap::Input(i), gain: *gain, pan: 0. }).collect(), effects: vec![] })
         .collect();
     let mut session = Session::start(RouteConfig {
+        align_inputs: vec![],
         inputs,
         output_buses: (0..outputs.len()).collect(),
         cables: outputs.iter().map(|t| t.0).collect(),

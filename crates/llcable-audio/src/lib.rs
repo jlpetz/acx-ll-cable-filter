@@ -38,6 +38,8 @@ pub struct RouteConfig {
     pub cables: Vec<CableId>,
     /// Input indexes refer to `inputs`. Bus indexes refer to earlier entries here.
     pub buses: Vec<Bus>,
+    /// Per bus, delay earlier sends to match the latest known DSP path at that merge. Empty leaves all buses unaligned.
+    pub align_inputs: Vec<bool>,
     /// Which bus each cable receives, in `cables` order. Multiple cables may subscribe to the same bus.
     pub output_buses: Vec<usize>,
     /// External WASAPI playback endpoint and its graph bus. These sinks follow the direct cables in [`RouteStatus::outputs`].
@@ -224,6 +226,12 @@ impl Session {
         self.destinations.read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|c| c.cable(id)).map(sinks::Control::enabled)
     }
 
+    /// Software compensation in the most recently accepted patch. Output and send indexes follow the configuration's order.
+    /// An unaligned output returns `None`. This reads a control-side copy and never calls the driver or audio thread.
+    pub fn send_delay_frames(&self, output: usize, send: usize) -> Option<usize> {
+        self.destinations.read().unwrap_or_else(|e| e.into_inner()).get(output)?.send_delays.get(send).copied()
+    }
+
     pub fn snapshot(&self) -> RouteStatus {
         let destinations = self.destinations.read().unwrap_or_else(|e| e.into_inner());
         RouteStatus {
@@ -309,7 +317,7 @@ fn run(
 ) -> Result<(), String> {
     let _com = Com::mta().map_err(|h| format!("Could not initialize the Windows audio thread ({h:#x})."))?;
     let (ids, origins) = inputs::resolve(&config.inputs, false)?;
-    let destinations = outputs::Plan::prepare(&config, &[], &origins, paused)?;
+    let mut destinations = outputs::Plan::prepare(&config, &[], &origins, paused)?;
     let mut sources = Vec::with_capacity(ids.len());
     for (id, meter) in ids.iter().zip(&state.inputs) {
         let capture = Input::open(id)?;
@@ -318,7 +326,9 @@ fn run(
         sources.push(Source { capture, buffer, expected: None });
     }
     let max_frames = sources[0].capture.capacity();
-    let mut router = Router::new(48_000, max_frames, sources.len(), config.buses).map_err(|e| e.to_string())?;
+    let mut router =
+        Router::new_with_alignment(48_000, max_frames, sources.len(), config.buses, &config.align_inputs).map_err(|e| e.to_string())?;
+    destinations.record_alignment(&router, &config.align_inputs);
     init();
     router.prepare_thread();
     let sync_group = sources[0].capture.is_tap() && sources.len() > 1;
@@ -444,6 +454,7 @@ mod tests {
     #[test]
     fn cold_start_refuses_a_live_prefix_before_endpoint_discovery_or_worker_initialization() {
         let config = RouteConfig {
+            align_inputs: vec![],
             inputs: vec!["absent endpoint".into()],
             cables: vec![],
             output_buses: vec![],

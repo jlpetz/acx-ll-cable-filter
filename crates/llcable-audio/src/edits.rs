@@ -50,8 +50,10 @@ impl Control {
             return Err("The routing session has stopped.".into());
         }
         let previous = current.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let destinations = Plan::prepare(&config, &previous, &format.origins, &[])?;
-        let router = Router::new(48_000, format.max_frames, format.origins.len(), config.buses).map_err(|e| e.to_string())?;
+        let mut destinations = Plan::prepare(&config, &previous, &format.origins, &[])?;
+        let router = Router::new_with_alignment(48_000, format.max_frames, format.origins.len(), config.buses, &config.align_inputs)
+            .map_err(|e| e.to_string())?;
+        destinations.record_alignment(&router, &config.align_inputs);
         let outputs = destinations.open(format)?;
         let edit = Edit { router, destinations, outputs, retained, result: Ok(()) };
         pending.send.push(edit).map_err(|_| "A previous route change is still pending.".to_owned())?;
@@ -112,6 +114,7 @@ mod tests {
     fn config(effect: Effect) -> RouteConfig {
         let bus = |effect| Bus { sends: vec![Send::unity(Tap::Input(0))], effects: vec![effect] };
         RouteConfig {
+            align_inputs: vec![],
             inputs: vec!["source".into()],
             cables: vec![CableId(1), CableId(2)],
             output_buses: vec![1, 0],

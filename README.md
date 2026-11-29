@@ -24,6 +24,10 @@ Each send can use the original source, the signal after a particular stage, or t
 
 Source, send and destination racks accept ordered stages. AEC uses a selected reference, ducking lowers one signal in response to another, and a gate can close a branch independently of the denoiser. The stereo EQ has separate low, mid and high gains and works at the incoming packet size. RNNoise, Sonora suppression and the isolated CLAP voice host operate in mono on their own branches. An untouched stereo send preserves left and right.
 
+Pick **Automatic gain (Sonora AGC2)** in **Add effect** to level speech on one branch. It works with echo cancellation and denoising switched off. For a noisy microphone, put a denoiser or gate ahead of automatic gain so the gain stage receives a quieter background.
+
+When a destination mixes a dry signal with a processed copy, enable **Align effect delays** on that destination and select **Apply changes**. The faster sends wait for the slowest known effect path in that mix. Each send shows the applied delay in frames and milliseconds. Other destinations keep their own timing. Alignment defaults to off.
+
 Select **Apply changes** to add or remove a cable or playback destination while audio runs. If the recording sources stay the same, the other destinations keep playing, their meters keep counting, and a new send can listen between two running effects. A change to which sources are captured briefly restarts the route.
 
 **Pause feed** releases just the selected cable for ordinary Windows playback. **Resume feed** reconnects it using its current mix. If Windows disables an active destination cable, the mixer reconnects it when it returns. **Stop audio** releases all the devices.

@@ -94,16 +94,29 @@ Publishing is tentative ('should probably publish the spec').
 
 ## Optional automatic gain control
 
-The owner put automatic gain control alongside EQ and voice changers in scope (2026-11-20). Our proposal is a
-separately switchable app effect using Sonora AGC2. Someone using headphones should be able to select it with AEC
-off, with any selected denoiser or on its own. TODO 11 covers the existing gate and the proposed gate-only mode.
+Built on 2026-11-29. The V2 mixer's **Add effect → Automatic gain (Sonora AGC2)** works in a source, send or output rack.
+`llcable_effects::automatic_gain_control()` exposes the same processor to Rust hosts. It uses adaptive digital gain and the peak
+limiter with hardware volume control off. It starts at unity gain, allows 18 dB of boost, targets 15 dB headroom, changes gain
+at up to 12 dB/s and limits the estimated background level to −60 dBFS. The stage has no dither or post-limiter trim.
 
-Start with AGC2's adaptive digital gain and peak limiter. Set `adaptive_digital` explicitly and leave
-`input_volume_controller` off so the level adjustment applies to the cable feed. Start after the optional denoiser
-and gate. Compare gain on and off on quiet speech followed by loud speech, a sudden peak and a pause with room tone.
-Check the speech level, peak clipping and any audible rise in background noise. Include AGC2 in TODO 10's digital
-silence check. Measure the added sample delay, p99 block time and audio-thread allocations with the offline harness (TODO 2).
-[Sonora 0.3.0 gain controls](https://github.com/dignifiedquire/sonora/blob/sonora-v0.3.0/crates/sonora/src/config.rs#L216-L250)
+`cargo run --release -p llcable-effects --example compare_agc` feeds dry and processed graphs the same 48 kHz recorded voice and
+fan fixture from `tools/fetch_test_audio.py`. Room noise varies in practice. These figures describe this recording on the dev VM.
+
+| Signal | Dry RMS | AGC2 RMS | AGC2 p99 time per 10 ms packet |
+| --- | ---: | ---: | ---: |
+| Quiet speech and fan | −49.1 dBFS | −44.1 dBFS | 35.8 µs |
+| Loud speech and fan | −25.6 dBFS | −22.7 dBFS | 39.6 µs |
+| Fan alone after speech | −60.5 dBFS | −60.5 dBFS | 35.4 µs |
+| Digital silence | Exact zero | Exact zero | 29.2 µs |
+
+The dry callback took 0.5–0.6 µs at p99. The processed callback allocated and freed nothing, including its first packet.
+A ±0.99 transient peaked at −0.3 dBFS. Three isolated samples in 384,000 loud-speech frames reached the positive PCM rail,
+with zero consecutive same-polarity rail samples. The stock configuration raised the fan-only pause by 6.8 dB and put 64 loud
+samples on a rail. These measurements informed the gentler preset. Turning down an already clipped recording cannot recover its peaks.
+
+An impulse delivered at four offsets within a packet measured 480 frames (10 ms) end to end through AGC2 alone. Consecutive compatible
+voice stages share the adapter. In the Sonora suppression → AGC2 test, both the intermediate tap and the AGC2 output peaked at frame
+814 relative to the input. A dry sibling stays stereo and keeps its timing. TODO 11 covers the separate gate.
 
 ## Exact mute: an output guarantee (not built)
 Whose: the end stage itself is the owner's, agreed on 2026-11-22 for later ("the exact-zero end stage later", TODO 10's

@@ -81,3 +81,53 @@ fn adding_rnnoise_after_running_aec_matches_cold_patch_latency_and_keeps_a_conti
     eprintln!("Speech to AEC3 + RNNoise: cold {cold_lag:.2} frames, live edit {live_lag:.2} frames. A continuous for {pos} frames.");
     assert!((live_lag - cold_lag).abs() < 0.5, "live edit changed the branch latency by {:.2} frames", live_lag - cold_lag);
 }
+
+#[test]
+fn aligned_destination_delays_its_dry_stereo_send_through_cold_start_and_live_reconfiguration() {
+    let inv = super::tests::inventory();
+    let [wet, sum, dry] = [1, 2, 3].map(|n| CableId(n).to_string());
+    let mut settings = Settings::default();
+    settings.toggle(&wet, "mic");
+    settings.source_effects.insert("mic".into(), vec![Stage::new(Kind::Rnnoise), Stage::new(Kind::Sonora)]);
+    settings.toggle(&sum, "out1");
+    settings.toggle(&sum, "mic");
+    settings.mixes.get_mut(&sum).unwrap().sends[1].after_effects = false;
+    settings.toggle(&dry, "mic");
+    settings.mixes.get_mut(&dry).unwrap().sends[0].after_effects = false;
+
+    // Check the actual mixed samples, including the startup transient. The independent cable gets the original stereo.
+    const PACKET: usize = 71;
+    let delay = nf_core::BLOCK + nf_stages::RNNOISE_LATENCY as usize + llcable_effects::SONORA_NS_DELAY;
+    let signal: Vec<_> = (0..8192).map(|i| [((i * 17 % 223) as f32 - 111.) / 512., ((i * 53 % 211) as f32 - 105.) / 512.]).collect();
+    for live in [false, true] {
+        settings.mixes.get_mut(&sum).unwrap().align_inputs = !live;
+        let initial = plan(&settings, &inv).unwrap();
+        let [a, b, c] = initial.config.output_buses[..] else { panic!("three cable outputs") };
+        let mut graph = Router::new_with_alignment(48_000, PACKET, 1, initial.config.buses, &initial.config.align_inputs).unwrap();
+        graph.prepare_thread();
+        let switch = if live { 20 * PACKET } else { 0 };
+        for (p, input) in signal.chunks(PACKET).enumerate() {
+            let start = p * PACKET;
+            if live && start == switch {
+                settings.mixes.get_mut(&sum).unwrap().align_inputs = true;
+                let edited = plan_reusing(&settings, &inv, &initial.channels).unwrap();
+                assert_eq!(edited.config.output_buses, [a, b, c]);
+                let mut next = Router::new_with_alignment(48_000, PACKET, 1, edited.config.buses, &edited.config.align_inputs).unwrap();
+                graph.activate_edit(&mut next, &edited.retained).unwrap();
+            }
+            graph.process_stereo(&[input]).unwrap();
+            assert_eq!(graph.output(c).unwrap(), input);
+            for (i, (mixed, wet)) in graph.output(b).unwrap().iter().zip(graph.output(a).unwrap()).enumerate() {
+                let n = start + i;
+                let expected_dry = if n < switch {
+                    signal[n]
+                } else if n < switch + delay {
+                    [0.; 2]
+                } else {
+                    signal[n - delay]
+                };
+                assert_eq!(*mixed, [wet[0] + expected_dry[0], wet[1] + expected_dry[1]], "live={live}, frame {n}");
+            }
+        }
+    }
+}

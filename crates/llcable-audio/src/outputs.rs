@@ -19,6 +19,7 @@ enum Endpoint {
 pub(super) struct Destination {
     endpoint: Endpoint,
     pub meter: Arc<Meter>,
+    pub send_delays: Vec<usize>,
 }
 
 impl Destination {
@@ -60,7 +61,7 @@ impl Plan {
                 destinations.push(c.clone());
             } else {
                 let control = Arc::new(sinks::Control::new(id, !paused.contains(&id)));
-                destinations.push(Destination { endpoint: Endpoint::Cable(control), meter: Arc::default() });
+                destinations.push(Destination { endpoint: Endpoint::Cable(control), meter: Arc::default(), send_delays: Vec::new() });
             }
         }
         // Use the identity of a running device even if it has disappeared since startup. Resolve only new selectors.
@@ -86,7 +87,11 @@ impl Plan {
                 } else {
                     (Arc::default(), origin.expect("every playback endpoint has a loop identity"))
                 };
-                destinations.push(Destination { endpoint: Endpoint::Playback { selector: selector.clone(), id, origin }, meter });
+                destinations.push(Destination {
+                    endpoint: Endpoint::Playback { selector: selector.clone(), id, origin },
+                    meter,
+                    send_delays: Vec::new(),
+                });
             }
         }
         let targets: Vec<_> = destinations.iter().map(Destination::identity).collect();
@@ -96,6 +101,15 @@ impl Plan {
         let buses: Vec<_> = config.output_buses.iter().copied().chain(config.playback.iter().map(|(_, bus)| *bus)).collect();
         inputs::check_loops(origins, &targets, &buses, &config.buses)?;
         Ok(Self { destinations, buses, retained })
+    }
+
+    pub fn record_alignment(&mut self, router: &Router, align_inputs: &[bool]) {
+        for (destination, &bus) in self.destinations.iter_mut().zip(&self.buses) {
+            destination.send_delays.clear();
+            if align_inputs.get(bus) == Some(&true) {
+                destination.send_delays.extend((0..).map_while(|send| router.send_delay_frames(bus, send)));
+            }
+        }
     }
 
     pub fn open(&self, format: &StreamFormat) -> Result<Vec<Output>, String> {
@@ -159,6 +173,7 @@ mod tests {
 
     fn route(cables: &[CableId]) -> RouteConfig {
         RouteConfig {
+            align_inputs: vec![],
             inputs: vec!["mic".into()],
             cables: cables.into(),
             buses: vec![Bus { sends: vec![Send::unity(Tap::Input(0))], ..Bus::default() }],
@@ -205,10 +220,37 @@ mod tests {
     }
 
     #[test]
+    fn published_send_delays_follow_destination_and_send_order_and_clear_on_disable() {
+        use llcable_routing::{Effect, Input, PacketEffect};
+        struct Delayed;
+        impl PacketEffect for Delayed {
+            fn latency_frames(&self, _: usize) -> Option<usize> {
+                Some(24)
+            }
+            fn process(&mut self, _: &mut [[f32; 2]], _: Option<Input<'_>>) {}
+        }
+
+        let mut config = route(&[CableId(1), CableId(2)]);
+        config.buses[0].effects.push(Effect::Custom(Box::new(Delayed)));
+        config.buses.push(Bus { sends: vec![Send::unity(Tap::Input(0)), Send::unity(Tap::Bus(0))], effects: vec![] });
+        config.align_inputs = vec![false, true];
+        config.output_buses = vec![1, 0];
+        let mut plan = Plan::prepare(&config, &[], &[None], &[]).unwrap();
+        let router = Router::new_with_alignment(48_000, 128, 1, config.buses, &config.align_inputs).unwrap();
+        plan.record_alignment(&router, &config.align_inputs);
+        assert_eq!(plan.destinations[0].send_delays, [24, 0]);
+        assert!(plan.destinations[1].send_delays.is_empty());
+
+        plan.record_alignment(&router, &[]);
+        assert!(plan.destinations.iter().all(|d| d.send_delays.is_empty()));
+    }
+
+    #[test]
     fn moving_external_playback_keeps_its_independent_clock_and_meter_slots() {
         let speaker = |s: &str| Destination {
             endpoint: Endpoint::Playback { selector: s.into(), id: s.into(), origin: Signal::Windows(s.into()) },
             meter: Arc::default(),
+            send_delays: vec![],
         };
         let current = vec![speaker("headphones"), speaker("monitor")];
         let mut config = route(&[CableId(3)]);

@@ -18,7 +18,7 @@ use nf_core::rt::Dither;
 use nf_core::stage::{Activation, AecTelemetry, ProcessIo, Stage};
 use nf_core::{BLOCK, Block, SAMPLE_RATE, db_to_lin};
 use nf_stages::{Aec3Stage, RnnoiseModel};
-use sonora::config::{MaxProcessingRate, NoiseSuppression, Pipeline};
+use sonora::config::{AdaptiveDigital, GainController2, MaxProcessingRate, NoiseSuppression, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 mod eq;
@@ -30,6 +30,11 @@ mod clap;
 pub use clap::{EffectInfo, FxControl, Parameter, clap_voice, clap_voice_controlled, inspect_clap};
 
 trait VoiceModel: Send {
+    /// Stream offset when called hop by hop. The shared packet adapter accounts for its own hop separately.
+    fn intrinsic_delay_frames(&self) -> Option<usize> {
+        None
+    }
+
     fn prepare_thread(&mut self) {}
     fn ready_on_thread(&self) -> bool {
         true
@@ -43,6 +48,8 @@ trait VoiceModel: Send {
 
 struct VoiceStage {
     model: Box<dyn VoiceModel>,
+    /// Input-to-output delay through this stage within its fused group, including the group's one adapter hop.
+    cumulative_frames: Option<usize>,
     mic_dither: Option<Dither>,
     meter: Option<StageMeter>,
     // Retain the clean result until the next hop. A mid-hop subscriber immediately sees the same phase as the final output.
@@ -59,6 +66,7 @@ struct Voice {
 impl Voice {
     fn new(model: impl VoiceModel + 'static, mic_dither: bool) -> Self {
         let stage = VoiceStage {
+            cumulative_frames: model.intrinsic_delay_frames().and_then(|frames| BLOCK.checked_add(frames)),
             model: Box::new(model),
             mic_dither: mic_dither.then(|| Dither::new(0x2545_F491)),
             meter: None,
@@ -124,6 +132,10 @@ impl Voice {
 }
 
 impl PacketEffect for Voice {
+    fn latency_frames(&self, stage: usize) -> Option<usize> {
+        self.stages[..self.active_stages].get(stage)?.cumulative_frames
+    }
+
     fn set_meter(&mut self, meter: &StageMeter) -> bool {
         // Construction attaches individual meters before adjacent voice stages share the adapter.
         self.stages[0].meter = Some(meter.clone());
@@ -146,6 +158,11 @@ impl PacketEffect for Voice {
 
     fn append_compatible(&mut self, next: &mut dyn PacketEffect) -> bool {
         if let Some(next) = (next as &mut dyn std::any::Any).downcast_mut::<Self>() {
+            let mut cumulative = self.stages.last().and_then(|stage| stage.cumulative_frames);
+            for stage in &mut next.stages {
+                cumulative = cumulative.and_then(|prior| prior.checked_add(stage.model.intrinsic_delay_frames()?));
+                stage.cumulative_frames = cumulative;
+            }
             self.stages.append(&mut next.stages);
             self.active_stages = self.stages.len();
             true
@@ -191,13 +208,22 @@ impl PacketEffect for Voice {
 /// Reserve a stage in a live extension without opening a second plugin or initializing a copy of a learned model.
 /// The running stage replaces this slot when `Router::activate_edit` commits the corresponding `Effect::ExtendPrefix`.
 pub fn retained_voice(key: Option<Tap>) -> Effect {
-    struct Passthrough;
+    retained_voice_with_latency(key, None)
+}
+
+/// Reserve a running voice stage with its original *standalone* reported latency. Fusion pays the packet-adapter hop once.
+pub fn retained_voice_with_latency(key: Option<Tap>, standalone_frames: Option<usize>) -> Effect {
+    struct Passthrough(Option<usize>);
     impl VoiceModel for Passthrough {
+        fn intrinsic_delay_frames(&self) -> Option<usize> {
+            self.0
+        }
+
         fn process(&mut self, input: &Block, out: &mut Block) {
             out.copy_from_slice(input);
         }
     }
-    let effect = Box::new(Voice::new(Passthrough, false));
+    let effect = Box::new(Voice::new(Passthrough(standalone_frames.and_then(|n| n.checked_sub(BLOCK))), false));
     match key {
         Some(key) => Effect::Sidechain { key, effect },
         None => Effect::Custom(effect),
@@ -222,6 +248,10 @@ pub fn prepare_voice_thread() {
 }
 
 impl VoiceModel for Rnnoise {
+    fn intrinsic_delay_frames(&self) -> Option<usize> {
+        Some(nf_stages::RNNOISE_LATENCY as usize)
+    }
+
     fn prepare_thread(&mut self) {
         prepare_voice_thread();
     }
@@ -244,12 +274,24 @@ pub fn noise_reduction() -> Effect {
     Effect::Custom(Box::new(Voice::new(Rnnoise { model: RnnoiseModel::new(), speech_probability: f32::NAN }, true)))
 }
 
-struct WebRtc(AudioProcessing);
+/// Sonora Moderate's 48 kHz capture-path offset, measured without the shared voice adapter.
+pub const SONORA_NS_DELAY: usize = 334;
+/// Sonora AGC2 acts within the current hop and adds no delay beyond the shared voice adapter.
+pub const SONORA_AGC_DELAY: usize = 0;
+
+struct WebRtc {
+    model: AudioProcessing,
+    intrinsic_delay: usize,
+}
 
 impl VoiceModel for WebRtc {
+    fn intrinsic_delay_frames(&self) -> Option<usize> {
+        Some(self.intrinsic_delay)
+    }
+
     fn process(&mut self, input: &Block, out: &mut Block) {
         // Builder and fixed-size buffers agree on mono at 48 kHz. Preserve one hop of matched dry audio on a library error.
-        if self.0.process_capture_f32(&[input], &mut [out]).is_err() {
+        if self.model.process_capture_f32(&[input], &mut [out]).is_err() {
             out.copy_from_slice(input);
         }
     }
@@ -257,18 +299,33 @@ impl VoiceModel for WebRtc {
 
 /// WebRTC noise suppression through Sonora, using its Moderate preset. AEC, automatic gain and all other APM processing are disabled.
 pub fn sonora_noise_reduction() -> Result<Effect, String> {
-    let mono48 = StreamConfig::new(SAMPLE_RATE, 1);
-    let config = Config {
-        pipeline: Pipeline { maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz, ..Default::default() },
-        noise_suppression: Some(NoiseSuppression::default()),
-        ..Default::default()
+    sonora_voice(Config { noise_suppression: Some(NoiseSuppression::default()), ..Default::default() }, SONORA_NS_DELAY)
+}
+
+/// Level mono voice with Sonora AGC2's adaptive digital controller and peak limiter. Start at unity, reserve 15 dB of
+/// adaptive headroom and cap boost at 18 dB. Uses the shared voice packet adapter, preserves exact digital silence and
+/// leaves the hardware microphone volume under the user's control.
+pub fn automatic_gain_control() -> Result<Effect, String> {
+    let adaptive = AdaptiveDigital {
+        headroom_db: 15.,
+        initial_gain_db: 0.,
+        max_gain_db: 18.,
+        max_output_noise_level_dbfs: -60.,
+        max_gain_change_db_per_second: 12.,
     };
+    let gain_controller2 = GainController2 { adaptive_digital: Some(adaptive), input_volume_controller: false, ..Default::default() };
+    sonora_voice(Config { gain_controller2: Some(gain_controller2), ..Default::default() }, SONORA_AGC_DELAY)
+}
+
+fn sonora_voice(mut config: Config, intrinsic_delay: usize) -> Result<Effect, String> {
+    let mono48 = StreamConfig::new(SAMPLE_RATE, 1);
+    config.pipeline = Pipeline { maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz, ..Default::default() };
     let mut model = AudioProcessing::builder().config(config).capture_config(mono48).render_config(mono48).build();
     if model.proc_sample_rate_hz() != SAMPLE_RATE as usize {
-        return Err(format!("WebRTC noise suppression initialized at {} Hz", model.proc_sample_rate_hz()));
+        return Err(format!("Sonora initialized at {} Hz instead of {SAMPLE_RATE}", model.proc_sample_rate_hz()));
     }
     model.process_capture_f32(&[&[0.0; BLOCK]], &mut [&mut [0.0; BLOCK]]).map_err(|e| e.to_string())?;
-    Ok(Voice::effect(WebRtc(model)))
+    Ok(Voice::effect(WebRtc { model, intrinsic_delay }))
 }
 
 struct Echo {
@@ -277,6 +334,10 @@ struct Echo {
 }
 
 impl VoiceModel for Echo {
+    fn intrinsic_delay_frames(&self) -> Option<usize> {
+        Some(nf_stages::AEC3_LATENCY as usize)
+    }
+
     fn reading(&self) -> StageReading {
         let stats = self.stage.aec_stats();
         StageReading { erle_db: Some(stats.erle_db), echo_delay_ms: Some(stats.echo_delay_ms), ..Default::default() }
@@ -326,6 +387,10 @@ struct StereoGate {
 }
 
 impl PacketEffect for StereoGate {
+    fn latency_frames(&self, stage: usize) -> Option<usize> {
+        (stage == 0).then_some(0)
+    }
+
     fn ready_on_thread(&self) -> bool {
         true
     }

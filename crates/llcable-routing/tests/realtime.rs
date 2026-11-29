@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use llcable_routing::{BusSpec, Ducking, EffectSpec, GraphSpec, Input, Send, Tap};
+use llcable_routing::{Bus, BusSpec, Ducking, Effect, EffectSpec, GraphSpec, Input, PacketEffect, Router, Send, Tap};
 
 thread_local! {
     static CALLS: Cell<usize> = const { Cell::new(0) };
@@ -61,4 +61,43 @@ fn activating_or_refusing_a_graph_at_the_packet_boundary_neither_allocates_nor_f
     active.process_stereo(&[&[[1., 0.], [0., 1.]]]).unwrap();
     assert_eq!(CALLS.get(), before);
     assert_eq!(active.output(0).unwrap(), [[0.5, 0.], [0., 0.5]]);
+}
+
+#[test]
+fn compensated_merges_and_delay_history_transfer_neither_allocate_nor_free() {
+    struct OneFrame([f32; 2]);
+    impl PacketEffect for OneFrame {
+        fn latency_frames(&self, _: usize) -> Option<usize> {
+            Some(1)
+        }
+        fn process(&mut self, stereo: &mut [[f32; 2]], _: Option<Input<'_>>) {
+            for frame in stereo {
+                std::mem::swap(frame, &mut self.0);
+            }
+        }
+    }
+    let build = || {
+        let source = Send::unity(Tap::Input(0));
+        Router::new_with_alignment(
+            48_000,
+            128,
+            1,
+            vec![Bus { sends: vec![source], effects: vec![Effect::Custom(Box::new(OneFrame([0.; 2])))] }, Bus {
+                sends: vec![source, Send::unity(Tap::Bus(0))],
+                effects: vec![],
+            }],
+            &[false, true],
+        )
+        .unwrap()
+    };
+    let (mut live, mut edit) = (build(), build());
+    let input = [[0.5, -0.25]; 128];
+    let before = CALLS.get();
+    live.process_stereo(&[&input[..31]]).unwrap();
+    live.activate_edit(&mut edit, &[(0, 0)]).unwrap();
+    for frames in [0, 1, 128, 13] {
+        live.process_stereo(&[&input[..frames]]).unwrap();
+    }
+    assert_eq!(CALLS.get(), before);
+    assert_eq!(live.output(1).unwrap(), [[1., -0.5]; 13]);
 }

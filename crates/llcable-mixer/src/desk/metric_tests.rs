@@ -195,6 +195,9 @@ fn check_windows_effects_from_cable_cards() {
 #[path = "clap_preset_test.rs"]
 mod clap_preset_test;
 
+#[path = "merge_gain_test.rs"]
+mod merge_gain_test;
+
 fn isolated_profile(test: &str) -> bool {
     use std::{env, fs, process};
     const CHILD: &str = "LLCABLE_MIXER_TEST_PROFILE";

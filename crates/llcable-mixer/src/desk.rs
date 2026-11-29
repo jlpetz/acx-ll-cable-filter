@@ -391,7 +391,11 @@ fn stage_stack(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, scope: &Sc
                 picker,
             )]));
         }
-        if matches!(s.kind, Kind::Aec | Kind::Rnnoise | Kind::Sonora) {
+        if s.kind == Kind::AutoGain {
+            controls
+                .push(caption("Levels speech and limits peaks. For a quieter background, place noise suppression or a gate before it."));
+        }
+        if matches!(s.kind, Kind::Aec | Kind::Rnnoise | Kind::Sonora | Kind::AutoGain) {
             controls.push(caption("Mono voice processing on this branch. Original sends retain their channels."));
         }
         if s.kind == Kind::Clap {
@@ -428,6 +432,9 @@ fn source(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, c: &Destination
         body.push(caption(format!("Connecting this source to {name} would create a feedback loop.")));
     }
     if let Some(send) = send {
+        if let Some(frames) = app.send_delay_frames(&id, &s.id) {
+            body.push(caption(format!("Applied alignment · {frames} frames ({:.2} ms)", frames as f64 / 48.0)));
+        }
         let shared = app.settings.source_effects.get(&s.id).map(Vec::as_slice).unwrap_or_default();
         let key = s.id.clone();
         let scope = Scope::Source(s.id.clone());
@@ -597,6 +604,24 @@ fn mixer(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                 );
             }
             right_pane.push(row(actions));
+            if count > 1 || mix.is_some_and(|m| m.align_inputs) {
+                let aligned = mix.is_some_and(|m| m.align_inputs);
+                let dest = id.clone();
+                right_pane.push(
+                    ToggleSwitch::new()
+                        .is_on(aligned)
+                        .is_enabled(!app.busy)
+                        .automation_name(format!("Align effect delays for {name}"))
+                        .on_toggled(cx.callback(move |value| Msg::Edit(Edit::AlignInputs(dest.clone(), value))))
+                        .slots([
+                            SlotView::new(ToggleSwitchSlot::OnContent, "Align effect delays"),
+                            SlotView::new(ToggleSwitchSlot::OffContent, "Align effect delays"),
+                        ])
+                        .tooltip(
+                            "Delay faster sends to match the slowest effect path in this mix. Device and acoustic delays are separate.",
+                        ),
+                );
+            }
             if app.scope.as_ref() == Some(&scope) {
                 right_pane.push(card(stage_stack(app, inv, cx, &scope, mix.map(|m| m.effects.as_slice()).unwrap_or_default())));
             }

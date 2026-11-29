@@ -1,34 +1,19 @@
 //! The processing thread is different from the graph builder, just as in a GUI host. Build FFT scratch there before audio starts.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/alloc.rs"]
+mod alloc;
 
-use llcable_effects::{EqSettings, echo_cancellation, equalizer, gate, noise_reduction, retained_voice, sonora_noise_reduction};
+use llcable_effects::{
+    EqSettings, automatic_gain_control, echo_cancellation, equalizer, gate, noise_reduction, retained_voice, sonora_noise_reduction,
+};
 use llcable_routing::{Bus, Effect, Router, Send, Tap};
-
-struct CountAlloc;
-thread_local! { static CALLS: Cell<usize> = const { Cell::new(0) }; }
-
-// SAFETY: each pointer and layout is forwarded unchanged to System. Const-initialized per-thread accounting cannot recurse.
-unsafe impl GlobalAlloc for CountAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _ = CALLS.try_with(|n| n.set(n.get() + 1));
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        let _ = CALLS.try_with(|n| n.set(n.get() + 1));
-        unsafe { System.dealloc(p, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOC: CountAlloc = CountAlloc;
 
 #[test]
 fn voice_processing_makes_no_audio_thread_allocations_or_frees_including_the_first_packet() {
     for (name, effects) in [
         ("RNNoise", vec![noise_reduction()]),
         ("Sonora", vec![sonora_noise_reduction().unwrap()]),
+        ("Sonora AGC2", vec![automatic_gain_control().unwrap()]),
         ("gate", vec![gate(-40.0).unwrap()]),
         ("stereo EQ", vec![equalizer(EqSettings { low_db: 6., mid_db: -3., high_db: 4. }).unwrap()]),
         ("AEC3", vec![echo_cancellation(Tap::Input(0)).unwrap()]),
@@ -44,7 +29,7 @@ fn voice_processing_makes_no_audio_thread_allocations_or_frees_including_the_fir
             router.prepare_thread();
             let inputs = std::array::from_fn::<_, 128, _>(|i| [(i as f32 * 0.25).sin() * 0.3, (i as f32 * 0.125).cos() * 0.4]);
             let silence = [[0.0; 2]; 128];
-            let start = CALLS.get();
+            let start = alloc::calls();
             for i in 0..720 {
                 let x = if (120..=500).contains(&i) { &inputs } else { &silence };
                 router.process_stereo(&[x]).unwrap();
@@ -53,7 +38,7 @@ fn voice_processing_makes_no_audio_thread_allocations_or_frees_including_the_fir
                     std::hint::black_box(meter.read());
                 }
             }
-            CALLS.get() - start
+            alloc::calls() - start
         })
         .join()
         .unwrap();
@@ -86,7 +71,7 @@ fn growing_trimming_and_regrowing_a_live_aec_rack_preserves_its_partial_hop_with
         reference.prepare_thread();
         let mut different = false;
         let mut total_frames = 0;
-        let before = CALLS.get();
+        let before = alloc::calls();
         for i in 0..172 {
             if let Some(edit) = match i {
                 47 => Some(&mut longer),
@@ -109,7 +94,7 @@ fn growing_trimming_and_regrowing_a_live_aec_rack_preserves_its_partial_hop_with
             total_frames += n;
         }
         assert!(different);
-        CALLS.get() - before
+        alloc::calls() - before
     })
     .join()
     .unwrap();

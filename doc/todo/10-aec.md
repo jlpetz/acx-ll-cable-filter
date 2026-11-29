@@ -325,6 +325,10 @@ Left: the quality report's echo-delay line can quote a turn's lead from before t
 (the turns measured are right); real speakers in phase 2 (TODO 13).
 
 ## Dither and FTZ/DAZ (decided by the owner 2026-11-22, from the matrix of 2026-11-21)
+
+The mixer's standalone Sonora AGC2 preserved exact digital silence on its own, including after a speech and fan sequence.
+It uses no mic dither. The relevant measurement and preset are in [TODO 17](17-post-effects.md#optional-automatic-gain-control).
+
 **The owner (2026-11-22):** our proposal below, "unless there is a better option I'm not seeing": dither while a filter runs,
 the guard off, none in bypass; the exact-zero end stage later.
 

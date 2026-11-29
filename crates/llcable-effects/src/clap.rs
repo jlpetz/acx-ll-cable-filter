@@ -13,6 +13,11 @@ struct Plugin {
 }
 
 impl VoiceModel for Plugin {
+    fn intrinsic_delay_frames(&self) -> Option<usize> {
+        // The host accepts zero-latency plugins and supplies the previous hop's wet result or its matching dry fallback.
+        Some(nf_core::BLOCK)
+    }
+
     fn process(&mut self, input: &Block, output: &mut Block) {
         // The worker has one hop to respond. FxClient supplies the matching delayed dry block on a miss.
         self.client.process(input, output, false);

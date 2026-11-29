@@ -255,7 +255,7 @@ pub fn view(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                 let scope = scope.clone();
                 let dest = o.clone();
                 nodes.push(node(
-                    &format!("Mix {n} sources"),
+                    &if mix.is_some_and(|m| m.align_inputs) { format!("Align & mix {n} sources") } else { format!("Mix {n} sources") },
                     "Edit the output mix",
                     *x,
                     y,

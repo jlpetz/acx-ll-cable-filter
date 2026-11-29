@@ -48,6 +48,7 @@ pub enum Kind {
     Equalizer,
     Rnnoise,
     Sonora,
+    AutoGain,
     Gate,
     Duck,
     Aec,
@@ -55,10 +56,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [Self::Gain, Self::Equalizer, Self::Rnnoise, Self::Sonora, Self::Gate, Self::Duck, Self::Aec, Self::Clap];
+    pub const ALL: [Self; 9] =
+        [Self::Gain, Self::Equalizer, Self::Rnnoise, Self::Sonora, Self::Gate, Self::AutoGain, Self::Duck, Self::Aec, Self::Clap];
 
     fn uses_voice_adapter(self) -> bool {
-        matches!(self, Self::Aec | Self::Rnnoise | Self::Sonora | Self::Clap)
+        matches!(self, Self::Aec | Self::Rnnoise | Self::Sonora | Self::AutoGain | Self::Clap)
     }
 
     pub fn title(self) -> &'static str {
@@ -67,6 +69,7 @@ impl Kind {
             Self::Equalizer => "Stereo equalizer",
             Self::Rnnoise => "RNNoise",
             Self::Sonora => "Sonora noise suppression",
+            Self::AutoGain => "Automatic gain (Sonora AGC2)",
             Self::Gate => "Noise gate",
             Self::Duck => "Sidechain ducking",
             Self::Aec => "Sonora echo cancellation",
@@ -122,6 +125,9 @@ pub struct Mix {
     pub sends: Vec<SourceSend>,
     pub effects: Vec<Stage>,
     pub muted: bool,
+    /// Compensate declared DSP delay differences before summing this destination's sends.
+    #[serde(default)]
+    pub align_inputs: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub disconnected: BTreeMap<String, SourceSend>,
 }
@@ -326,6 +332,8 @@ struct ActiveRack {
     bus: usize,
     effects: RackEffects,
     meters: Range<usize>,
+    /// Standalone delays before grouping, for compiling a retained voice prefix without reopening models or plugins.
+    latencies: Vec<Option<usize>>,
     /// Active CLAP stages by their logical position, including when several processors share a packet adapter.
     plugins: BTreeMap<usize, FxControl>,
     // Logical stages in the compiled processor, including a previously used tail that was deactivated live.
@@ -462,6 +470,7 @@ fn build_effect(stage: &Stage, key: Option<Tap>, i: usize, plugins: &mut BTreeMa
         }
         Kind::Rnnoise => Ok(llcable_effects::noise_reduction()),
         Kind::Sonora => llcable_effects::sonora_noise_reduction(),
+        Kind::AutoGain => llcable_effects::automatic_gain_control(),
         Kind::Aec => llcable_effects::echo_cancellation(key.ok_or("Choose the captured playback reference for echo cancellation.")?),
         Kind::Clap => {
             let p = stage.clap.as_ref().ok_or("Choose a CLAP file in the effect rack.")?;
@@ -513,6 +522,7 @@ impl PlannedBus {
         let mut effects = Vec::new();
         let mut plugins = BTreeMap::new();
         let active = self.effects.stages.len();
+        let mut latencies = Vec::with_capacity(active);
         let mut width = active;
         if let Some(old) = previous
             && let Some(rack) = old.racks.get(&self.id)
@@ -525,8 +535,11 @@ impl PlannedBus {
             let old_meters = &old.meters[rack.meters.clone()];
             for (i, ((stage, key), label)) in self.effects.stages.iter().zip(self.labels).enumerate() {
                 let (effect, meter) = if i >= keep {
-                    build_effect(stage, *key, i, &mut plugins)?.observe()
+                    let effect = build_effect(stage, *key, i, &mut plugins)?;
+                    latencies.push(effect.latency_frames());
+                    effect.observe()
                 } else {
+                    latencies.push(rack.latencies[i]);
                     if let Some(control) = rack.plugins.get(&i) {
                         let before = rack.effects.stages[i].0.clap.as_ref().expect("live CLAP stage");
                         let values = parameter_changes(control.info(), before, stage.clap.as_ref().expect("matched CLAP stage"))?;
@@ -535,9 +548,9 @@ impl PlannedBus {
                         }
                         plugins.insert(i, control.clone());
                     }
-                    // A growing rack reserves compatible group slots; a reused rack only needs its original sidechain edges.
-                    let slot = if growing && stage.kind.uses_voice_adapter() {
-                        llcable_effects::retained_voice(*key)
+                    // Compiling the new sends needs the same adapter boundaries and delays as the processors we will retain.
+                    let slot = if stage.kind.uses_voice_adapter() {
+                        llcable_effects::retained_voice_with_latency(*key, rack.latencies[i])
                     } else if let Some(key) = *key {
                         Effect::Duck { key, settings: Ducking { attenuation_db: 0.0, ..Ducking::default() } }
                     } else {
@@ -562,7 +575,9 @@ impl PlannedBus {
             }
         } else {
             for (i, ((stage, key), label)) in self.effects.stages.iter().zip(self.labels).enumerate() {
-                let (effect, meter) = build_effect(stage, *key, i, &mut plugins)?.observe();
+                let effect = build_effect(stage, *key, i, &mut plugins)?;
+                latencies.push(effect.latency_frames());
+                let (effect, meter) = effect.observe();
                 effects.push(effect);
                 channels.meters.push((label, meter));
             }
@@ -570,7 +585,14 @@ impl PlannedBus {
                 effects.push(Effect::Gain(0.0));
             }
         }
-        channels.racks.insert(self.id, ActiveRack { bus, effects: self.effects, meters: start..channels.meters.len(), plugins, width });
+        channels.racks.insert(self.id, ActiveRack {
+            bus,
+            effects: self.effects,
+            meters: start..channels.meters.len(),
+            latencies,
+            plugins,
+            width,
+        });
         Ok(Bus { sends: self.sends, effects })
     }
 }
@@ -736,7 +758,12 @@ fn prepare(settings: &Settings, inventory: &Inventory, previous: Option<&Channel
     let mut cables = Vec::new();
     let mut output_buses = Vec::new();
     let mut playback = Vec::new();
+    let mut align_inputs = Vec::new();
     for (out, bus) in outputs {
+        if settings.mixes[&out.id].align_inputs {
+            align_inputs.resize(buses.len(), false);
+            align_inputs[bus] = true;
+        }
         if let Some(cable) = out.cable {
             cables.push(cable);
             output_buses.push(bus);
@@ -758,7 +785,7 @@ fn prepare(settings: &Settings, inventory: &Inventory, previous: Option<&Channel
         .enumerate()
         .map(|(i, b)| b.compile(i, previous, &mut channels, &mut retained, &mut parameters))
         .collect::<Result<_, _>>()?;
-    Ok(Plan { config: RouteConfig { inputs, cables, buses, output_buses, playback }, channels, retained, parameters })
+    Ok(Plan { config: RouteConfig { inputs, cables, buses, output_buses, playback, align_inputs }, channels, retained, parameters })
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -832,7 +859,7 @@ mod tests {
         assert!(parameter_changes(&info, &before, &next).is_err());
     }
 
-    fn inventory() -> Inventory {
+    pub(super) fn inventory() -> Inventory {
         let cables: Vec<_> =
             (1..=3).map(|n| CableInfo { id: CableId(n), label: n.to_string(), health: "Started".into(), ports: vec![] }).collect();
         let mut outputs: Vec<_> =
@@ -846,6 +873,16 @@ mod tests {
     }
     fn gain(db: i16) -> Stage {
         Stage { db, ..Stage::new(Kind::Gain) }
+    }
+
+    #[test]
+    fn old_mixes_leave_alignment_off_and_presets_keep_each_outputs_choice() {
+        let old: Mix = serde_json::from_str(r#"{"sends":[],"effects":[],"muted":false}"#).unwrap();
+        assert!(!old.align_inputs);
+        let aligned = Mix { align_inputs: true, ..old.clone() };
+        let preset = Preset { mixes: [("A".into(), old), ("B".into(), aligned)].into(), source_effects: BTreeMap::new() };
+        let saved = serde_json::to_string(&preset).unwrap();
+        assert_eq!(serde_json::from_str::<Preset>(&saved).unwrap(), preset);
     }
 
     #[test]

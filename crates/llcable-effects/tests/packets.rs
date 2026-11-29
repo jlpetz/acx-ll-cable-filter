@@ -1,4 +1,6 @@
-use llcable_effects::{echo_cancellation, gate, noise_reduction, sonora_noise_reduction};
+use llcable_effects::{
+    SONORA_AGC_DELAY, SONORA_NS_DELAY, automatic_gain_control, echo_cancellation, gate, noise_reduction, sonora_noise_reduction,
+};
 use llcable_routing::{Bus, Effect, Input, Router, RoutingError, Send, Tap};
 
 fn routed(effect: Effect) -> Router {
@@ -24,8 +26,8 @@ fn signal(n: usize) -> Vec<[f32; 2]> {
 }
 
 #[test]
-fn rnnoise_and_webrtc_are_continuous_across_device_packets_and_do_not_delay_the_dry_split() {
-    for create in [noise_reduction as fn() -> Effect, || sonora_noise_reduction().unwrap()] {
+fn voice_effects_are_continuous_across_device_packets_and_do_not_delay_the_dry_split() {
+    for create in [noise_reduction as fn() -> Effect, || sonora_noise_reduction().unwrap(), || automatic_gain_control().unwrap()] {
         let input = signal(96_000);
         let mut whole = routed(create());
         let mut split = routed(create());
@@ -48,6 +50,60 @@ fn rnnoise_and_webrtc_are_continuous_across_device_packets_and_do_not_delay_the_
             assert!(silence.output(0).unwrap().iter().all(|&v| v == [0.0; 2]));
             assert!(silence.output(1).unwrap().iter().all(|v| v[0].abs() < 1e-7 && v[1].abs() < 1e-7));
         }
+    }
+}
+
+#[test]
+fn sonora_impulse_delay_is_stable_across_hop_phases() {
+    for (name, factory, intrinsic) in [
+        ("AGC2", automatic_gain_control as fn() -> Result<Effect, String>, SONORA_AGC_DELAY),
+        ("NS", sonora_noise_reduction, SONORA_NS_DELAY),
+    ] {
+        let effect = factory().unwrap();
+        assert_eq!(effect.latency_frames(), Some(480 + intrinsic), "{name}");
+        let mut router = routed(effect);
+        for phase in [0, 97, 301, 479] {
+            let position = 3 * 480 + phase;
+            let mut input = [0.; 8 * 480];
+            input[position] = 0.2;
+            let mut output = Vec::with_capacity(input.len());
+            for packet in input.chunks(127) {
+                router.process(&[Input::Mono(packet)]).unwrap();
+                output.extend(router.output(1).unwrap().iter().map(|frame| frame[0]));
+            }
+            let at = nf_stages::harness::peak_index(&output);
+            assert!(output[at].abs() > 0.001);
+            assert_eq!(at - position, 480 + intrinsic, "{name} at phase {phase}");
+            if name == "AGC2" {
+                assert!(output.iter().enumerate().all(|(i, &v)| i == at || v == 0.), "gain on silence generated a signal");
+            }
+        }
+    }
+}
+
+#[test]
+fn adding_agc_to_a_sonora_denoiser_keeps_the_tapped_denoised_voice_at_the_same_sample() {
+    let bus = Bus {
+        sends: vec![Send::unity(Tap::Input(0))],
+        effects: vec![sonora_noise_reduction().unwrap(), automatic_gain_control().unwrap()],
+    };
+    let tap = Bus { sends: vec![Send::unity(Tap::Stage(0, 0))], effects: vec![] };
+    let mut router = Router::new(48_000, 128, 1, vec![bus, tap]).unwrap();
+    router.prepare_thread();
+    let mut input = [0.; 12 * 480];
+    let at = 5 * 480 + 97;
+    input[at] = 0.3;
+    let mut outputs: [Vec<f32>; 2] = std::array::from_fn(|_| Vec::with_capacity(input.len()));
+    for packet in input.chunks(128) {
+        router.process(&[Input::Mono(packet)]).unwrap();
+        for (bus, rendered) in outputs.iter_mut().enumerate() {
+            rendered.extend(router.output(bus).unwrap().iter().map(|frame| frame[0]));
+        }
+    }
+    for rendered in &outputs {
+        let index = nf_stages::harness::peak_index(rendered);
+        assert!(rendered[index].abs() > 0.001);
+        assert_eq!(index - at, 480 + SONORA_NS_DELAY);
     }
 }
 
@@ -143,7 +199,7 @@ fn fused_denoisers_report_separate_hop_levels_and_only_rnnoise_reports_speech_pr
 }
 #[test]
 fn voice_stages_require_their_actual_processing_rate() {
-    for effect in [noise_reduction(), sonora_noise_reduction().unwrap(), gate(-40.0).unwrap()] {
+    for effect in [noise_reduction(), sonora_noise_reduction().unwrap(), automatic_gain_control().unwrap(), gate(-40.0).unwrap()] {
         let result = Router::new(44_100, 128, 1, vec![Bus { sends: vec![Send::unity(Tap::Input(0))], effects: vec![effect] }]);
         assert_eq!(result.err(), Some(RoutingError::EffectSampleRate { bus: 0, required: 48_000 }));
     }

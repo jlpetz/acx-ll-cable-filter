@@ -49,6 +49,7 @@ impl Patch {
     fn config(&self, b_gain: f32, effects: Vec<Effect>) -> RouteConfig {
         let bus = |gain, effects| Bus { sends: vec![Send { from: Tap::Input(0), gain, pan: 0. }], effects };
         RouteConfig {
+            align_inputs: vec![],
             inputs: vec![self.input.clone()],
             cables: self.ids.to_vec(),
             output_buses: vec![1, 2],
@@ -198,6 +199,7 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
         marks.trace_packets(seconds);
     }
     let config = RouteConfig {
+        align_inputs: vec![],
         inputs: vec![selector],
         buses: vec![Bus { sends: vec![Send::unity(Tap::Input(0))], effects: vec![marks.witness()] }],
         cables: vec![output],

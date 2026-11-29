@@ -45,6 +45,7 @@ pub enum StageEdit {
 pub enum Edit {
     Send(String, String),
     Mute(String),
+    AlignInputs(String, bool),
     Level(String, String, i16),
     Balance(String, String, i16),
     Tap(String, String, Option<usize>),
@@ -192,6 +193,19 @@ impl Mixer {
         self.session.as_ref()?.cable_enabled(id)
     }
 
+    pub fn send_delay_frames(&self, output: &str, source: &str) -> Option<usize> {
+        if self.busy || !self.status.as_ref()?.running {
+            return None;
+        }
+        let mix = self.saved_patch.as_ref()?.mixes.get(output)?;
+        if !mix.align_inputs {
+            return None;
+        }
+        let send = mix.sends.iter().position(|send| send.source == source)?;
+        let dest = self.channels.outputs.iter().position(|id| id == output)?;
+        self.session.as_ref()?.send_delay_frames(dest, send)
+    }
+
     pub fn changed(&self) -> bool {
         self.saved_patch.as_ref().is_some_and(|s| self.settings.mixes != s.mixes || self.settings.source_effects != s.source_effects)
     }
@@ -319,6 +333,13 @@ impl Mixer {
             Edit::Mute(id) => {
                 let m = self.settings.mixes.entry(id).or_default();
                 m.muted = !m.muted;
+            }
+            Edit::AlignInputs(id, enabled) => {
+                let Some(mix) = self.settings.mixes.get_mut(&id) else { return };
+                if mix.align_inputs == enabled {
+                    return;
+                }
+                mix.align_inputs = enabled;
             }
             Edit::Forget(id) => {
                 self.settings.mixes.remove(&id);

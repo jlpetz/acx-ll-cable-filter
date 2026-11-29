@@ -260,9 +260,18 @@ mic CABLE-A, the chain 10 ms (RNNoise), 5 sweeps a run.
 - **A lead on the late wake (2026-11-24, from the STATS stall's trace):** under Driver Verifier any of our driver's spin
   locks taken from PASSIVE_LEVEL can stall its caller for milliseconds (Force IRQL checking's memory trim; TODO 19's spike
   file). The 12.7-15.8 ms holds were on runs with the exclusive output on our driver: if that wake made such a call into
-  AudioCodec.sys, they are a dev-box artefact. To check (ours): a kernel trace across a latency run. Open until a trace
-  catches one (Astra, 2026-11-24, with the owner).
-- Next: that check; then the exclusive figure against an exclusive cable-only probe.
+  AudioCodec.sys, they may be a dev-box artefact. The later trace below identifies the specific path.
+- **Exclusive-output hold traced, 2026-11-29.** Two kernel ETW captures used the legacy WASAPI route, exclusive VB-CABLE A mic,
+  exclusive LLCable-A playback at 160 frames, virtual sweeps and `--save-blocks`. Matched each block's wake and output clock QPC to
+  the MMCSS audio thread's context switches. In the second capture, block 1083 spent 15.728 ms inside the wake and left 480 mic frames
+  queued. Within `EventRender::hand_next` → `AudioRenderClient::write_to_device`, ACX dispatched the request through KMDF.
+  `Wdf01000!FxVerifierLock::Lock` and `::Unlock` each yielded the thread 16 times. The 32 off-CPU intervals accounted for 15.252 ms.
+  The next block was serviced inside the same wake. Repeated deadline misses triggered the mic's 5 ms recovery and invalidated that
+  latency run. Its pre-restart blocks and stacks establish the cause of the reproduced hold. Three independent 6.21–9.52 ms holds
+  in the first trace showed the same 32 yields during the exclusive write. No other audio test or build ran during capture.
+- The historical blocks have no stacks. Their behavior matches the reproduced audio-thread hold. The earlier statistics IOCTL trace
+  separately caught Force IRQL memory trimming. The mixer writes its direct cable feed through mapped memory. Leave its buffering
+  and Verifier settings as they are. The exclusive figure against an exclusive cable-only probe and the physical-device tests remain.
 
 ## Budget (built and run 2026-11-01)
 The readout now comes split into where each block's first sample spends its time (engine.md, "The latency budget", has the

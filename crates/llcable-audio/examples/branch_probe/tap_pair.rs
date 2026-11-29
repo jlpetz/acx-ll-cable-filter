@@ -54,6 +54,7 @@ fn probe(source: &str, destination: &str, seconds: usize, period: &str, coded: b
         vec![Bus { sends: vec![Send::unity(Tap::Input(0)), Send::unity(Tap::Input(1))], effects: vec![] }]
     };
     let session = Session::start(RouteConfig {
+        align_inputs: vec![],
         inputs: [a, b].iter().map(|c| format!("loopback:acx-ll-cable:{}/speakers", c.id)).collect(),
         cables: vec![b.id],
         output_buses: vec![buses.len() - 1],
