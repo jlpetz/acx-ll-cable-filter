@@ -355,6 +355,8 @@ pub struct RingHeader {
 pub struct ReaderSample {
     pub state: u32,
     pub packet: u32,
+    /// Ring position after the same pass that published `underrun_frames`.
+    pub read_frame: u64,
     pub moved: u64,
     pub underrun_frames: u64,
 }
@@ -366,10 +368,12 @@ impl RingHeader {
         for _ in 0..4 {
             let seq = self.clock_sequence.load(Ordering::Acquire);
             if seq & 1 == 0 {
+                let read_frame = self.read_frame.load(Ordering::Relaxed);
                 let sample = ReaderSample {
                     state: self.state.load(Ordering::Relaxed),
                     packet: self.packet_frames.load(Ordering::Relaxed),
-                    moved: self.read_frame.load(Ordering::Relaxed).wrapping_sub(self.frames_copied.load(Ordering::Relaxed)),
+                    read_frame,
+                    moved: read_frame.wrapping_sub(self.frames_copied.load(Ordering::Relaxed)),
                     underrun_frames: self.underrun_frames.load(Ordering::Relaxed),
                 };
                 fence(Ordering::Acquire);

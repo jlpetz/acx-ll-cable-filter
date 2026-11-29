@@ -199,13 +199,21 @@ struct CableWriter {
     drift: Drift,
     previous_reader: usize,
     line: ReaderSample,
+    first_end: u64,
 }
 
 impl CableWriter {
     fn attach(id: CableId) -> std::io::Result<Self> {
         let feed = attach_live_to(id, LIVE_CAPACITY)?;
-        Ok(Self { feed, active: false, drift: Drift::default(), previous_reader: 0, line: ReaderSample::default() })
+        Ok(Self { feed, active: false, drift: Drift::default(), previous_reader: 0, line: ReaderSample::default(), first_end: 0 })
     }
+}
+
+// A reader can request another empty packet between the first header sample and the first publication. Its underrun counter may
+// reach us on a later callback. A post-publication short read must exhaust that whole publication, advancing read_frame to its end.
+fn account_underruns(meter: &Meter, missing: u64, acquiring: bool, read_frame: u64, first_end: u64) {
+    let count = if acquiring || read_frame < first_end { &meter.startup } else { &meter.underrun };
+    count.fetch_add(missing, Relaxed);
 }
 
 // SAFETY: ring() borrows the mapping and finished() only checks the ATTACH event or broker process. The sole writer
@@ -234,13 +242,11 @@ unsafe impl PacketWriter for CableWriter {
         };
         self.previous_reader = reader;
         meter.period.store(reader as u32, Relaxed);
-        if !self.active || moved {
-            meter.startup.fetch_add(missing, Relaxed);
-        } else {
-            meter.underrun.fetch_add(missing, Relaxed);
-        }
+        let acquiring = !self.active || moved;
+        account_underruns(meter, missing, acquiring, line.read_frame, self.first_end);
         if reader == 0 {
             self.active = false;
+            self.first_end = 0;
             return true;
         }
         if reader > ring.capacity() as usize {
@@ -249,11 +255,21 @@ unsafe impl PacketWriter for CableWriter {
         let mut writer = Writer::new(ring);
         let n = samples.len();
         let period = n.max(reader);
-        if !self.active || moved {
-            let prime = (period as u64).saturating_sub(writer.fill());
-            writer.produce(prime, |_| [0.; 2]);
+        if acquiring {
+            let start = writer.write_frame();
+            let fill = writer.fill();
+            let prime = (period as u64).saturating_sub(fill);
+            // Commit the prime and first source packet together. A reader sees either the old end or the whole first publication.
+            let wrote = writer.produce(prime + n as u64, |pos| {
+                let offset = pos - start;
+                if offset < prime { [0.; 2] } else { samples[(offset - prime) as usize] }
+            });
+            self.first_end = start + wrote;
+            meter.lost.fetch_add(n as u64 - wrote.saturating_sub(prime), Relaxed);
             self.active = true;
             self.drift = Drift::default();
+            self.drift.correction((fill + prime) as usize, period / 3, 2 * period, n);
+            return true;
         }
         let fill = writer.fill() as usize;
         let adjustment = self.drift.correction(fill, period / 3, 2 * period, n);
@@ -280,6 +296,44 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn delayed_counter_before_first_publication_is_startup_and_later_starvation_is_real() {
+        let meter = Meter::default();
+        let mut reader = nf_vmic::ring::ReaderModel::new(256);
+        let slots = [[0.5; 2]; 256];
+        let mut packet = [[0.; 2]; 128];
+        let mut last = 0;
+        let mut account = |r: &nf_vmic::ring::ReaderModel, acquiring, first_end| {
+            account_underruns(&meter, r.underrun_frames - last, acquiring, r.read_frame, first_end);
+            last = r.underrun_frames;
+        };
+        // The reader reaches an empty ring twice before a single publication of 128 prime + 128 source frames.
+        // The writer first learns about the second miss after it has published, when the reader has consumed its prime.
+        reader.pass(0, &slots, &mut packet);
+        account(&reader, true, 0);
+        reader.pass(0, &slots, &mut packet);
+        reader.pass(256, &slots, &mut packet);
+        account(&reader, false, 256);
+        assert_eq!((meter.level().startup_silent_frames, meter.level().underrun_frames), (256, 0));
+        // With the source stalled, the reader consumes the second half, then requests a packet twice from the now-empty ring.
+        for _ in 0..3 {
+            reader.pass(256, &slots, &mut packet);
+        }
+        account(&reader, false, 256);
+        reader.pass(320, &slots, &mut packet);
+        account(&reader, false, 256);
+        assert_eq!(reader.underrun_frames, 576);
+        assert_eq!((meter.level().startup_silent_frames, meter.level().underrun_frames), (256, 320));
+    }
+
+    #[test]
+    fn an_ambiguous_update_on_the_first_publication_boundary_counts_as_run_loss() {
+        let meter = Meter::default();
+        account_underruns(&meter, 256, false, 256, 256);
+        account_underruns(&meter, 128, false, 512, 256);
+        assert_eq!((meter.level().startup_silent_frames, meter.level().underrun_frames), (0, 384));
+    }
 
     struct FakeFeed<'a> {
         owner: ThreadId,

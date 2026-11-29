@@ -130,6 +130,39 @@ fn check_rnnoise(rec: &Recording, expected_frames: usize) -> Result<(), String> 
     Ok(())
 }
 
+/// Match a driver deadline to the input thread's wakes and the coded part of this recording. Read the log after capture.
+fn underrun_events(control: &nf_vmic::Device, previous: u64, marks: &Marks, recording: &Recording) -> Result<(), String> {
+    let stats = control.stats().map_err(|e| e.to_string())?;
+    let mut qpc = 0;
+    let before = marks.now();
+    // SAFETY: valid writable counter on Windows. Bracketing this call bounds the alignment error.
+    unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut qpc) }.map_err(|e| e.to_string())?;
+    let now = u64::midpoint(before, marks.now());
+    let true_ns = |ticks: u64| i128::from(now) + (i128::from(ticks) - i128::from(qpc)) * 1_000_000_000 / i128::from(stats.qpc_frequency);
+    let arrivals = marks.arrivals();
+    let interval = marks.routed_interval();
+    let receipt = recording.packets.first().map(|&(_, t)| t);
+    let ms = |ns: i128| ns as f64 / 1e6;
+    for e in stats.underrun_events().entries {
+        if e.sequence <= previous || e.attach != stats.ring.attaches as u32 || e.kind != nf_vmic::protocol::EVENT_READER_UNDERRUN {
+            continue;
+        }
+        let ns = true_ns(e.qpc);
+        let i = arrivals.partition_point(|&t| i128::from(t) < ns);
+        let prev = i.checked_sub(1).map(|n| ms(ns - i128::from(arrivals[n])));
+        let next = arrivals.get(i).map(|&t| ms(i128::from(t) - ns));
+        let clip = interval.map(|(first, last)| (ms(ns - i128::from(first)), ms(ns - i128::from(last))));
+        let first_read = receipt.map(|r| ms(ns - i128::from(r)));
+        println!(
+            "Driver underrun {} frames at ring {:?}, input wake {i}, between router arrivals {prev:?}/{next:?} ms, \
+             relative to first recorder receipt {first_read:?} ms and first/last routed markers {clip:?} ms.",
+            e.frames,
+            e.ring()
+        );
+    }
+    Ok(())
+}
+
 fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, monitor: bool) -> Result<(), String> {
     let open = match period {
         "default" => Playback::open_default_period,
@@ -152,7 +185,13 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
     } else {
         (format!("acx-ll-cable:{input}/microphone"), "Out")
     };
-    let marks = Marks::new();
+    let engineering = nf_vmic::Device::open_path(&nf_vmic::protocol::control_path(&output))
+        .ok()
+        .and_then(|dev| dev.stats().ok().map(|s| (dev, s.underrun_events_logged)));
+    let mut marks = Marks::new();
+    if engineering.is_some() {
+        marks.trace_packets(seconds);
+    }
     let config = RouteConfig {
         inputs: vec![selector],
         buses: vec![Bus { sends: vec![Send::unity(Tap::Input(0))], effects: vec![marks.witness()] }],
@@ -204,15 +243,19 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
     );
     println!("Observed source packet frames at markers (frames: count): {:?}", marks.packet_sizes());
     println!("Router processed {} source frames, {} output frames.", src.frames, dst.frames);
-    if !status.running || status.outputs_offline[0] || src.dropped_frames != 0 || dst.dropped_frames != 0 || dst.underrun_frames != 0 {
-        return Err(status.error.unwrap_or("The cable route stopped, lost frames, or reported a steady-state underrun.".into()));
+    if let Some((control, since)) = engineering {
+        underrun_events(&control, since, &marks, &rec)?;
     }
+    let fidelity = check_dry(source_description, &rec, 1., sent.frames, true, &marks);
     // This probe plays exactly one coded clip surrounded by silence. A second voice, or a corrupted sample outside
     // the clip, must fail this check even if every expected marker was also received.
     if rec.frames.iter().any(|&f| f != [0.; 2] && decode(f).is_none_or(|n| n >= sent.frames)) {
         return Err("The destination received unexpected audio outside the submitted stereo codes.".into());
     }
-    check_dry(source_description, &rec, 1., sent.frames, true, &marks)
+    if !status.running || status.outputs_offline[0] || src.dropped_frames != 0 || dst.dropped_frames != 0 || dst.underrun_frames != 0 {
+        return Err(status.error.unwrap_or("The cable route stopped, lost frames, or reported a run underrun.".into()));
+    }
+    fidelity
 }
 
 fn duration(text: &str) -> Result<usize, String> {

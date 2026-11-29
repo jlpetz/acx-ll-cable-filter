@@ -130,6 +130,19 @@ the player-to-recorder median was 16.37–19.33 ms and p99 was 17.37–19.88 ms 
 the low-period player's 256-frame target fill. Keep A standalone for this route: if an app feeds A's ring, A Out
 receives that feed.
 
+On a later start the mixer counted 128 startup frames and 128 run underrun frames. B's driver retained one event
+covering all 256 frames at ring position `[0,0)`. Both silent packets preceded the producer's first publication.
+The mixer sampled the startup counter before publishing and learned of the second miss at the next callback.
+It now publishes the prime and first source packet together. A delayed counter increase observed while the reader
+is still short of that first publication's end can only be startup silence. At or beyond the boundary, an ambiguous
+increase counts as a run underrun. The raw cable counters and the one-packet prime retain their original meaning.
+The probe checks coded samples even when the transport reports an underrun. With engineering access it correlates
+each driver event's ring position and time to input wakes, first recorder receipt and routed clip markers.
+Across 12 subsequent starts, B received all 1,728,000 stereo frames and 1,716 markers, with no source gaps, ring
+drops, run underruns or unexpected audio. Each initial driver event covered 128 frames at `[0,0)`.
+Per-run player-to-recorder p50 was 15.50–17.38 ms and p99 was 17.30–19.45 ms. A deterministic reader model
+checks the rarer delayed startup update as well as real starvation at and beyond the first publication's end.
+
 The driver's plain playback-to-recording path and the Windows playback monitor are different sources. A Out can
 carry A's app feed while something else plays into A In. A future direct render tap should retain that distinction
 and cover multiple concurrent playback streams. Its first acceptance cases should include both player periods below and

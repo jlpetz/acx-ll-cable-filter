@@ -42,6 +42,9 @@ pub struct Marks {
     start: Instant,
     submitted: Arc<[AtomicU64]>,
     routed: Arc<[(AtomicU64, AtomicU32)]>,
+    // Only the single-bus cable route uses this bounded trace of source packet arrival, including silent packets.
+    arrivals: Arc<[AtomicU64]>,
+    next_arrival: usize,
 }
 
 impl Marks {
@@ -51,7 +54,23 @@ impl Marks {
             start: Instant::now(),
             submitted: marks.clone().map(|_| AtomicU64::new(0)).collect(),
             routed: marks.map(|_| (AtomicU64::new(0), AtomicU32::new(0))).collect(),
+            arrivals: Arc::default(),
+            next_arrival: 0,
         }
+    }
+
+    pub fn trace_packets(&mut self, seconds: usize) {
+        self.arrivals = (0..(seconds + 5) * RATE / 32).map(|_| AtomicU64::new(0)).collect();
+    }
+
+    pub fn arrivals(&self) -> Vec<u64> {
+        self.arrivals.iter().map(|s| s.load(Relaxed)).take_while(|&n| n != 0).collect()
+    }
+
+    pub fn routed_interval(&self) -> Option<(u64, u64)> {
+        let mut stamps = self.routed.iter().map(|(s, _)| s.load(Relaxed)).filter(|&n| n != 0);
+        let first = stamps.next()?;
+        Some((first, stamps.next_back().unwrap_or(first)))
     }
 
     pub fn now(&self) -> u64 {
@@ -101,6 +120,10 @@ impl PacketEffect for Marks {
     }
 
     fn process(&mut self, samples: &mut [[f32; 2]], _key: Option<Input<'_>>) {
+        if let Some(slot) = self.arrivals.get(self.next_arrival) {
+            slot.store(self.now(), Relaxed);
+            self.next_arrival += 1;
+        }
         // Find the first complete code in this packet. Only candidate markers need a second decode.
         if let Some((offset, first)) = samples.iter().enumerate().find_map(|(i, &s)| decode(s).map(|n| (i, n))) {
             let skip = first.next_multiple_of(STRIDE) - first;
