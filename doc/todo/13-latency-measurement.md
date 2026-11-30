@@ -298,6 +298,10 @@ confirmed 2.67 ms recorder period. The 16-frame exclusive request failed with ex
 from the playback sample's AudioClock time to the recording sample's packet timestamp. For the time when the recording
 app can actually read its packet, use the ring-write-to-recorder marker test in TODO 19.
 
+After installing the shared-control-device driver from `702e6e5`, repeated both exclusive LLCable runs with the same
+settings. All five sweeps in each run were valid. Cable-only was 0.66 ms and app + output cable was 38.30 ms.
+The 27.34 ms readout + 10 ms chain offset + 0.66 ms transit accounts for 38.00 ms, within 0.30 ms of the sweep.
+
 ## Budget (built and run 2026-11-01)
 The readout now comes split into where each block's first sample spends its time (engine.md, "The latency budget", has the
 definitions): **mic delivery + wait + output queue + render side = the readout**, block for block (`pipeline/tests/budget.rs`),

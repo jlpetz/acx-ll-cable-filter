@@ -35,6 +35,24 @@ Not for us: NDIS/WiFi, VM switch, port/miniport checking; IRP logging is a diagn
   [documented deletion order](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/using-control-device-objects#deleting-a-control-device-object)
   and [Microsoft's sideband control-device sample](https://github.com/microsoft/Windows-driver-samples/blob/main/general/toaster/toastDrv/kmdf/filter/sideband/filter.c).
 
+## Shared control device under Verifier, 2026-11-30
+
+Installed the signed 128-frame Release package built from `702e6e5` on A and B, with standard Driver Verifier active.
+
+- Removed and re-added a third cable while A was feeding a 128-frame recorder. Across 26 seconds, all 1,248,000 stereo
+  frames were bit-exact and in order, with zero gaps, repeats, corrupt frames or driver underruns. The third cable's
+  pending feed received `ERROR_DEVICE_REMOVED`. Its held read-only handle kept returning `ERROR_BAD_COMMAND` after
+  re-add, while a fresh handle at the same public path succeeded.
+- Held B's render tap and engineering statistics handle across disable/enable while A remained installed. The retired
+  statistics handle failed before and after B came back. The new tap still worked after closing the old tap.
+- Disabled A, then B, while keeping B's diagnostics handle open. Re-enabled B, then A. New handles worked while the
+  original still reported removal. Closing the original left B's replacement working. The regression below repeats this case.
+- Restricted interactive-token diagnostics and privileged access checks passed. All four float/24-in-32 and open-order
+  cases passed through the loopback and render tap. Five feeder exits during streaming completed through cancellation.
+- The package update gave all six Windows audio endpoints new IDs. Its map resolved all six and all six default audio
+  roles pointed to the same logical devices. Subsequent disable/enable cycles preserved the updated IDs. Both cables
+  finished enabled with the same identities and microphone variants. No reboot was needed.
+
 ## Dev-box rules that carry over
 - Commit and `sync` before every install; never install over a build with a removal bug while Verifier is on.
 - Never stop a process with Git Bash's `kill` or `pkill`, nor `taskkill /T` (2026-11-23: a bash kill ended services.exe's
