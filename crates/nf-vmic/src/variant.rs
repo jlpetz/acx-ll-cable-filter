@@ -279,7 +279,7 @@ pub fn format_shown(s: &Shown) -> String {
 pub fn switch(label: &Label, target: Variant, say: &mut dyn FnMut(&str)) -> Result<Outcome, SetupError> {
     let _lock = SetupLock::take(&LOCK, LOCK_WAIT, say)?;
     say(&format!("Looking for {} (its identity's nodes only)", label.friendly_name()));
-    let present = Present::read()?;
+    let present = Present::for_binding()?;
     let entries = setup::store::read().map_err(SetupError::Store)?.entries;
     let mut plan = plan::plan_variant(label, target, false, &entries, &present.nodes)?;
     if let VariantPlan::Keep { node } = plan {

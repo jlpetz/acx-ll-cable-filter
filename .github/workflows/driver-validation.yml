@@ -1,0 +1,38 @@
+name: Driver static validation
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main]
+    paths: ['driver/**', 'tools/ci/Install-Wdk.ps1', '.github/workflows/driver-validation.yml']
+  pull_request:
+    paths: ['driver/**', 'tools/ci/Install-Wdk.ps1', '.github/workflows/driver-validation.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  whcp:
+    name: WHCP ${{ matrix.target }} x64
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [24H2, 25H2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up the Windows Driver Kit
+        shell: pwsh
+        run: ./tools/ci/Install-Wdk.ps1
+      - name: Trace Release rebuild, check INF and run WHCP suites
+        shell: pwsh
+        run: ./driver/scripts/Test-DriverStatic.ps1 -Target ${{ matrix.target }} -OutputDirectory "$env:RUNNER_TEMP/driver-analysis"
+      - name: Preserve CodeQL results and the Driver Verification Log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AudioCodec-WHCP-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/driver-analysis/reports/
+          if-no-files-found: warn

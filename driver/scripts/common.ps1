@@ -64,6 +64,8 @@ function Find-WdkTool([string]$Name) {
 # it, a missing tool is an error.
 $script:RepoRoot = Split-Path -Parent $DriverRoot
 function Get-CableTool([switch]$Build) {
+    $packaged = Join-Path $RepoRoot 'bin\acx-ll-cable.exe'
+    if (-not $Build -and (Test-Path -LiteralPath $packaged -PathType Leaf)) { return $packaged }
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
     $tool = Join-Path $target 'release\acx-ll-cable.exe'
     if ($Build) {

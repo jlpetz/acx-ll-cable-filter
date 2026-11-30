@@ -9,17 +9,26 @@
 .EXAMPLE
     .\Get-DriverStatus.ps1
 #>
+param([ValidateSet('Release', 'Debug')][string]$Configuration = 'Release')
+
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 Write-Step 'Test signing'
 Write-Host "   boot entry: $(if (Get-TestSigning) { 'on' } else { 'off' }); running kernel: $(if (Get-TestSigningActive) { 'on' } else { 'off' })"
 
 Write-Step 'Test certificate'
-$cert = Get-TestCert
+$catalog = Join-Path $DriverRoot "out\$Configuration\$PackageName\$PackageName.cat"
+$cert = if (Test-Path -LiteralPath $catalog -PathType Leaf) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $catalog
+    Write-Host "   package catalog signature: $($signature.Status)"
+    $signature.SignerCertificate
+} else {
+    Get-TestCert
+}
 if ($cert) {
     Write-Host "   $($cert.Thumbprint), until $($cert.NotAfter.ToString('yyyy-MM-dd')); trusted: $(Test-CertTrusted $cert)"
 } else {
-    Write-Note 'none (Setup-TestSigning.ps1 makes it)'
+    Write-Note 'No package signer or local development certificate found.'
 }
 
 Write-Step "Cables (variants: $(($HardwareIds.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', '))"
@@ -28,7 +37,8 @@ try { $tool = Get-CableTool } catch { Write-Note "$($_.Exception.Message) A shor
 if ($tool) {
     $null = Invoke-CableTool $tool @('list')
 } else {
-    $ids = @($HardwareIds.Values) + $LegacyHardwareIds
+    # Without the setup tool the shared WDK sample ID cannot establish ownership.
+    $ids = @($HardwareIds.Values) + @($LegacyHardwareIds | Where-Object { $_ -ine 'ROOT\AudioCodec' })
     $devices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $d = $_; @($ids | Where-Object { $d.HardwareID -contains $_ }).Count -gt 0 })
     if ($devices.Count -eq 0) { Write-Note 'none present' }
     foreach ($d in $devices) {

@@ -26,6 +26,10 @@ acx-ll-cable: ACX-LL-Cable's setup (each cable has its own In and recording outp
       ends \": disabled\"; \": disabled at the next restart\" while a disable Windows couldn't finish waits for one (the
       cable still works); \": disabled, not in every hardware profile\" for a stopped setup run's, or another tool's for this
       profile only (devcon's). Any user.
+  acx-ll-cable install-mode
+      Prints migrate, update or add for the present cable devices, or fails if another device uses the AudioCodec service.
+  acx-ll-cable is-cable-inf <path>
+      Checks an INF's installed cable models. Exit 0 for a recognised cable package, 3 for a different or ambiguous one, 2 on error.
   acx-ll-cable endpoint <label|id> In|Out|Out-5ms (also speakers|microphone|call-microphone)
       The cable's endpoint for that role as Windows has it now, found by the cable's identity and the endpoint's pin, never by
       name: one line, its id, its state (active, disabled in the Sound panel, unplugged) and its name in quotes. None now
@@ -40,6 +44,8 @@ acx-ll-cable: ACX-LL-Cable's setup (each cable has its own In and recording outp
   acx-ll-cable remove --all [--forget]
       Removes the cable's device (every device of ours with --all, the old driver's too). Its identity stays, so `add` brings
       it back with its identity (its endpoints new), unless --forget.
+  acx-ll-cable remove-owned-devices [--forget]
+      Same ownership checks as remove --all. The uninstall script uses this name so an older executable cannot perform its removal.
   acx-ll-cable disable <label>
   acx-ll-cable enable <label>
       Turns the cable off, keeping it installed, across restarts too, until `enable` turns it back on; its endpoints keep their
@@ -73,6 +79,8 @@ restart, then run this again, which says what is still wrong); `endpoint`: 3 no 
 enum Cmd {
     Help,
     List,
+    InstallMode,
+    IsCableInf(String),
     Add { label: Label, mics: Option<Variant>, adopt: Option<String>, map: Option<PathBuf> },
     Remove { target: RemoveTarget, forget: bool },
     Disable { label: Label },
@@ -137,6 +145,8 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
     let cmd = match command.as_str() {
         "help" | "--help" | "-h" | "/?" => Cmd::Help,
         "list" => Cmd::List,
+        "install-mode" => Cmd::InstallMode,
+        "is-cable-inf" => Cmd::IsCableInf((*positional.first().ok_or("'is-cable-inf' takes an INF path")?).clone()),
         "add" => Cmd::Add { label: label(positional.first().copied(), "add")?, mics: opt_mics, adopt: adopt.clone(), map: map.clone() },
         "remove" => {
             let target = match (all, positional.first()) {
@@ -147,6 +157,8 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
             };
             Cmd::Remove { target, forget }
         }
+        "remove-owned-devices" if positional.is_empty() && !all => Cmd::Remove { target: RemoveTarget::All, forget },
+        "remove-owned-devices" => return Err("'remove-owned-devices' takes only --forget".into()),
         "disable" => Cmd::Disable { label: label(positional.first().copied(), "disable")? },
         "enable" => Cmd::Enable { label: label(positional.first().copied(), "enable")? },
         "endpoint" => {
@@ -171,7 +183,8 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
     let no_map = map.is_none();
     let none = allowed(&[opt_mics.is_none(), adopt.is_none(), !forget, !all, a_mics.is_none(), b_mics.is_none(), no_map]);
     let (max, ok) = match &cmd {
-        Cmd::Help | Cmd::List => (0, none),
+        Cmd::Help | Cmd::List | Cmd::InstallMode => (0, none),
+        Cmd::IsCableInf(_) => (1, none),
         Cmd::Disable { .. } | Cmd::Enable { .. } => (1, none),
         Cmd::Update { .. } => (1, allowed(&[opt_mics.is_none(), adopt.is_none(), !forget, !all, a_mics.is_none(), b_mics.is_none()])),
         Cmd::Endpoint { .. } | Cmd::Variant { .. } => (2, none),
@@ -273,6 +286,31 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Cmd::InstallMode => match setup::Present::for_binding() {
+            Ok(present) => {
+                let mode = if present.nodes.iter().any(|n| n.is_legacy()) {
+                    "migrate"
+                } else if present.nodes.is_empty() {
+                    "add"
+                } else {
+                    "update"
+                };
+                println!("{mode}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Cmd::IsCableInf(path) => match setup::devices::is_cable_inf(&path) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(3),
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
         Cmd::Endpoint { cable, role } => match Snapshot::read() {
             Ok(s) => match endpoint_answer(&s, &cable, role) {
                 Ok(line) => {
@@ -332,6 +370,9 @@ mod tests {
         assert_eq!(p("remove B"), Ok(Cmd::Remove { target: RemoveTarget::Label(l("B")), forget: false }));
         assert_eq!(p("remove B --forget"), Ok(Cmd::Remove { target: RemoveTarget::Label(l("B")), forget: true }));
         assert_eq!(p("remove --all --forget"), Ok(Cmd::Remove { target: RemoveTarget::All, forget: true }));
+        assert_eq!(p("remove-owned-devices --forget"), p("remove --all --forget"));
+        assert_eq!(p("remove-owned-devices"), p("remove --all"));
+        assert!(p("remove-owned-devices B").is_err());
         assert_eq!(p("variant B low-latency"), Ok(Cmd::Variant { label: l("B"), target: Variant::LowLatency }));
         assert_eq!(p("disable b"), Ok(Cmd::Disable { label: l("B") }));
         assert_eq!(p("enable B"), Ok(Cmd::Enable { label: l("B") }));

@@ -1,7 +1,17 @@
 # 18. Packaging, signing, licences and the user setup guide
 
+## GitHub tester builds
+
+The workflow `.github/workflows/tester-release.yml` builds the native x64 apps, cable tools, example effect and driver on
+hosted Windows runners. A successful `main` run provides a downloadable tester archive. Version tags can publish the ZIP
+and its SHA-256 as a GitHub prerelease. The driver uses a fresh test certificate for each build. The archive includes its
+public certificate. The signing key stays on the ephemeral runner. [Tester setup and removal](../tester-build.md)
+
+The owner deferred purchasing a production certificate until closer to signing. Driver validation can proceed with a
+test-signed build. The production installer, onboarding and final distribution decision remain open.
+
 ## Packaging
-- **Target:** Windows 11 (22000+), the owner's decision.
+- **Target:** the original app target is Windows 11 (22000+). The bundled ACX driver uses KMDF 1.35 and its current package targets Windows 11 24H2 or newer. Use that minimum for the downloadable cable and mixer bundle.
 - **CPU:** x86-64-v3 (AVX2, BMI1/2, FMA, F16C, LZCNT, MOVBE), the owner's decision (2026-10-28): Intel Core and Xeon from Haswell (2013) on, but for Lakefield's Core i3/i5 L-series, and AMD from Zen (2017) on, with its Excavator APUs. `.cargo/config.toml` lists what it leaves out (many Pentium, Celeron and Atom chips). Both exes refuse any other CPU at start-up, with the reason, and exit with code 5 (`crates/nf-app/src/cpu_check.rs`). Proposed (ours): the installer checks the CPU too, before it installs anything.
 - **Before a release, check the CPU gate's asm:** build both exes' asm and run `python tools/check_cpu_gate_asm.py` (its docstring has the commands). It fails if what runs before the gate has a VEX, BMI, LZCNT or MOVBE instruction, which would crash the very CPUs the gate is for, without a word (`doc/dev/build-report.md` §11). LLVM decides that code, so run it after every toolchain update as well. Proposed (ours): pin the release's nightly in `rust-toolchain.toml`, so the check covers the compiler that built the release.
 - **Windows App Runtime 2.x:** for the settings window only; the engine doesn't need it.

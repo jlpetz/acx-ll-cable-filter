@@ -2,6 +2,8 @@
 
 ACX-LL-Cable is a low-latency virtual audio cable for Windows. Each cable has one playback input and one or two recording outputs. The optional mixer captures a source once, splits or mixes stereo audio, and applies effects on the routes you choose.
 
+Download a Windows x64 tester build from GitHub to try the cable and both apps without compiling them. The package includes a test-signed driver for a test-mode machine. [Download and setup](doc/tester-build.md)
+
 ## Try a plain cable
 
 With Cable A installed, select **LLCable-A In** as the output of a player and **LLCable-A Out** as the input of a recorder. Play a clip and record it. **LLCable-A Out-5ms** carries the same signal with a 5 ms default engine period for apps that use Windows' default timing. The cable also works with the filter app closed. Some pickers append **(ACX-LL-Cable A)**. Older installations may show **Speakers**, **Microphone** and **Call Microphone** respectively.

@@ -24,7 +24,7 @@
 //!   open order, and a small-period helper. A refusal is the driver's only where its RefusedCaptureOpens rose (exit 1); any
 //!   other exits 4. A float render stream can play the test signal (`--signal`), so a float capture of the microphone, which
 //!   decodes it and counts its gaps and repeats. `--check-signal` makes the capture verdict depend on bit-exact continuity.
-//! - `formats` exercises exclusive float and 24-in-32 loopback, refusal, retry and raw stereo signal integrity in both open orders.
+//! - `formats` exercises exclusive format refusal/retry and stereo signal integrity, or shared loopback at a verified 24-in-32 device format.
 //! - `latency` attaches a ring, feeds it at a fill target and records the capture endpoint in the same process, timing each
 //!   frame from the feed's publication to its receipt (the host's QPC when GetBuffer returned its packet, and the frame's
 //!   device time: GetBuffer's device QPC position plus its place in the packet), and checks that its own stream read the
@@ -216,11 +216,13 @@ nf-vmic-test: the driver's app-fed capture ring (TODO 19, spike check 4). Run it
       across each resume, by at least the frames between; FAIL otherwise, or for any other stamp off the grid (in the
       first run, or after the driver's first packet since a Start: listed with its offset); INCONCLUSIVE when a resume's
       step couldn't be compared, or the grid couldn't be found from the first run's notifications (too few packets).
-  nf-vmic-test formats [--path PATH] [--mic low-latency|call] [--tap]
+  nf-vmic-test formats [--path PATH] [--mic low-latency|call] [--tap | --shared-pcm24]
       On an idle cable, start one exclusive endpoint, try the opposite format on its peer, and retry in the matching
       format with the first stream still running. Run both open orders and both formats. Compare the received stereo
       frames to the known float or PCM words, including the 24-in-32 padding and clipping limits. With --tap also
-      compare every frame from the independent playback tap to the same clip.
+      compare every frame from the independent playback tap to the same clip. --shared-pcm24 instead checks the stored
+      device format on both ends and sends a 24-bit-representable stereo clip between two shared-mode float clients.
+      Set both device formats to 48 kHz stereo 24-in-32 in Sound first; a different format gives INCONCLUSIVE.
   nf-vmic-test communications [--path PATH] [--mic low-latency|call] [--helper none|before|after]
       Feed a known stereo signal into the app ring. Record through Windows' shared 48 kHz 16-bit mono Communications
       conversion, check both channels in the downmix and time publication to receipt. Optionally open a small-period RAW helper.

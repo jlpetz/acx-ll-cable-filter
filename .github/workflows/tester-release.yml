@@ -1,0 +1,135 @@
+name: Windows tester build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Matches the compiler used for the dev-box CPU-gate assembly checks.
+  RUSTUP_TOOLCHAIN: nightly-2026-11-15
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    name: Offline tests for the tester build
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-11-15 --profile minimal
+      # The downloadable build uses native speech stages. nf-ort is the optional ONNX evaluation backend.
+      - run: cargo test --locked --workspace --exclude nf-ort
+      - run: 'python -m pip install --only-binary=:all: numpy soundfile soxr'
+      - run: python -m unittest discover -s tools -p "test_*.py"
+      - run: ./tools/test_cable_defaults.ps1
+      - run: ./tools/ci/test_package_identity.ps1
+        shell: powershell
+
+  package:
+    name: Build and test-sign the x64 bundle
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-11-15 --profile minimal
+      - name: Build the apps, helpers and gain plug-in
+        run: |
+          cargo build --locked --release --bins -p nf-app -p llcable-mixer -p llcable-control -p llcable-sdk -p nf-fx -p nf-vmic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -p nf-fx --example gain
+      - name: Check the CPU startup path in the release executables
+        run: |
+          foreach ($bin in 'noise-filter','noise-filter-cli','llcable-mixer') {
+            $package = if ($bin -eq 'llcable-mixer') { 'llcable-mixer' } else { 'nf-app' }
+            cargo rustc --locked --release -p $package --bin $bin -- --emit asm
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python -I tools/check_cpu_gate_asm.py
+      - name: Install SDK and WDK
+        run: ./tools/ci/Install-Wdk.ps1
+      - name: Build and verify the test-signed driver
+        shell: powershell
+        run: |
+          . ./driver/scripts/common.ps1
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -CertStoreLocation 'Cert:\LocalMachine\My' `
+              -KeyExportPolicy NonExportable -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(90) `
+              -TextExtension @('2.5.29.19={text}CA=FALSE')
+          $public = Join-Path $env:RUNNER_TEMP 'LLCable-Test.cer'
+          Export-Certificate -Cert $cert -FilePath $public | Out-Null
+          foreach ($store in 'Root', 'TrustedPublisher') {
+            Import-Certificate -FilePath $public -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+          }
+          ./driver/scripts/Build-Driver.ps1 -Configuration Release -PacketFrames 128
+          $package = Join-Path $DriverRoot 'out\Release\AudioCodec'
+          & (Find-WdkTool 'infverif.exe') /w (Join-Path $package 'AudioCodec.inf')
+          if ($LASTEXITCODE -ne 0) { throw "InfVerif failed ($LASTEXITCODE)" }
+          $catalog = Join-Path $package 'audiocodec.cat'
+          $signature = Get-AuthenticodeSignature -LiteralPath $catalog
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+            throw 'The catalog does not match the exported tester certificate.'
+          }
+          $signTool = Find-WdkTool 'signtool.exe'
+          foreach ($file in 'AudioCodec.sys','AudioCodec.inf') {
+            & $signTool verify /q /pa /c $catalog (Join-Path $package $file)
+            if ($LASTEXITCODE -ne 0) { throw "Catalog verification failed for $file" }
+          }
+      - name: Assemble tester ZIP
+        run: |
+          python -I tools/ci/package_tester.py --release-dir target/release `
+            --certificate "$env:RUNNER_TEMP/LLCable-Test.cer" --output dist/llcable-windows-x64-test.zip
+      - name: Smoke-test the extracted cable setup tool
+        shell: powershell
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'tester-bundle'
+          Expand-Archive -LiteralPath 'dist/llcable-windows-x64-test.zip' -DestinationPath $bundle
+          . (Join-Path $bundle 'driver/scripts/common.ps1')
+          $tool = Get-CableTool
+          $expected = (Get-Item -LiteralPath (Join-Path $bundle 'bin\acx-ll-cable.exe')).FullName
+          if ((Get-Item -LiteralPath $tool).FullName -ne $expected) { throw 'Setup did not resolve the bundled executable.' }
+          & $tool --help
+          if ($LASTEXITCODE -ne 0) { throw "The bundled cable setup tool failed to start ($LASTEXITCODE)." }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llcable-windows-x64-test
+          path: |
+            dist/llcable-windows-x64-test.zip
+            dist/llcable-windows-x64-test.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  tagged-driver-checks:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/driver-validation.yml
+
+  prerelease:
+    name: Publish tagged tester build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [tests, package, tagged-driver-checks]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: llcable-windows-x64-test
+      - name: Publish a GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --prerelease --title "$GITHUB_REF_NAME tester build" \
+            --notes "Windows x64 tester build. The driver uses a temporary test certificate. Follow TESTING.md in the ZIP on a test-mode Windows machine." \
+            llcable-windows-x64-test.zip llcable-windows-x64-test.zip.sha256

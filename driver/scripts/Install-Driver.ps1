@@ -46,15 +46,25 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'common.ps1')
+. (Join-Path $PSScriptRoot 'PackageIdentity.ps1')
 Assert-Admin
-if (-not (Get-TestSigningActive)) { throw 'Test signing is not active: run Setup-TestSigning.ps1, then reboot.' }
-$cert = Get-TestCert
-if (-not $cert -or -not (Test-CertTrusted $cert)) { throw 'The test certificate is missing or untrusted: run Setup-TestSigning.ps1.' }
-
+if (-not (Get-TestSigningActive)) { throw 'Test signing is not active. See TESTING.md in the download or Setup-TestSigning.ps1 in a source checkout for the steps, including a restart.' }
 $package = Join-Path $DriverRoot "out\$Configuration\$PackageName"
 $inf = Join-Path $package $InfName
-if (-not (Test-Path $inf)) { throw "No package: run Build-Driver.ps1 first ($inf)." }
+if (-not (Test-Path -LiteralPath $inf)) { throw "Missing package ($inf). Re-extract the complete tester ZIP or run Build-Driver.ps1 in a source checkout." }
+$catalog = Join-Path $package "$PackageName.cat"
+$signature = Get-AuthenticodeSignature -LiteralPath $catalog
+if ($signature.Status -ne 'Valid' -or -not (Test-CertTrusted $signature.SignerCertificate)) {
+    throw 'Trust the public certificate that signed this package in LocalMachine\Root and LocalMachine\TrustedPublisher. See TESTING.md in a downloaded tester build.'
+}
 $tool = Get-CableTool -Build:$BuildTool
+if (-not (Test-CableInf $tool $inf)) { throw "Could not identify $inf as an LLCable driver package." }
+# Decide from the setup tool's proven nodes. A different device using the WDK sample's service
+# must stop the install before staging: our INF registers that same service.
+$mode = & $tool install-mode
+if ($LASTEXITCODE -ne 0 -or $mode -notin @('add', 'update', 'migrate')) {
+    throw 'The setup tool could not establish a safe installation mode. See its diagnostic above.'
+}
 
 Write-Step "Add the package to the driver store (pnputil /add-driver, no device installed)"
 pnputil /add-driver $inf
@@ -64,16 +74,12 @@ if ($LASTEXITCODE -eq $RebootRequired) {
 }
 if ($LASTEXITCODE -ne 0) { throw "pnputil /add-driver failed ($LASTEXITCODE)" }
 
-function Test-Present([string[]]$Ids) {
-    @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $d = $_; @($Ids | Where-Object { $d.HardwareID -contains $_ }).Count -gt 0 }).Count -gt 0
-}
-
-$status = { & (Join-Path $PSScriptRoot 'Get-DriverStatus.ps1') }
+$status = { & (Join-Path $PSScriptRoot 'Get-DriverStatus.ps1') -Configuration $Configuration }
 $map = @()
 if ($EndpointMap) { $map = @('--endpoint-map', $EndpointMap) }
 $pending = @(Get-PendingCables)
 $switchA = $false
-if ((Test-Present $LegacyHardwareIds) -or $pending.Count -gt 0) {
+if ($mode -eq 'migrate' -or $pending.Count -gt 0) {
     if ($pending.Count -gt 0) { Write-Note "an earlier migration left these cables to make, record or map: $($pending -join ', ')" }
     Write-Step 'Migrate the old driver''s devices to cables (acx-ll-cable migrate)'
     $arguments = @('migrate', $package)
@@ -81,7 +87,7 @@ if ((Test-Present $LegacyHardwareIds) -or $pending.Count -gt 0) {
     if ($PSBoundParameters.ContainsKey('CableBMics')) { $arguments += @('--b-mics', $CableBMics) }
     $code = Invoke-CableTool $tool ($arguments + $map)
     Exit-ForToolCode $code 'the migration' $status
-} elseif (Test-Present @($HardwareIds.Values)) {
+} elseif ($mode -eq 'update') {
     Write-Step 'Move every cable to the new package (acx-ll-cable update)'
     . (Join-Path $PSScriptRoot 'Update-DefaultAudio.ps1')
     $arguments = @('update', $package) + $map

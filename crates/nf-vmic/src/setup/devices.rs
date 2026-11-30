@@ -50,15 +50,15 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SP_CLASSINSTALL_HEADER, SP_COPY_STYLE, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W,
     SP_INF_INFORMATION, SP_ORIGINAL_FILE_INFO_W, SP_PROPCHANGE_PARAMS, SPDIT_COMPATDRIVER, SPDRP_CONFIGFLAGS, SPDRP_FRIENDLYNAME,
     SPDRP_HARDWAREID, SPOST_PATH, SetupCloseInfFile, SetupCopyOEMInfW, SetupDiBuildDriverInfoList, SetupDiCallClassInstaller,
-    SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW, SetupDiEnumDeviceInfo, SetupDiEnumDriverInfoW,
+    SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW, SetupDiEnumDeviceInfo, SetupDiEnumDriverInfoW, SetupDiGetActualModelsSectionW,
     SetupDiGetActualSectionToInstallW, SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW, SetupDiGetDeviceInstanceIdW,
     SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW, SetupDiGetDriverInfoDetailW, SetupDiOpenDevRegKey,
-    SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW, SetupDiSetDeviceRegistryPropertyW, SetupFindFirstLineW, SetupFindNextMatchLineW,
-    SetupGetInfDriverStoreLocationW, SetupGetInfInformationW, SetupGetStringFieldW, SetupOpenInfFileW,
-    SetupQueryInfOriginalFileInformationW,
+    SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW, SetupDiSetDeviceRegistryPropertyW, SetupFindFirstLineW, SetupFindNextLine,
+    SetupFindNextMatchLineW, SetupGetFieldCount, SetupGetInfDriverStoreLocationW, SetupGetInfInformationW, SetupGetStringFieldW,
+    SetupOpenInfFileW, SetupQueryInfOriginalFileInformationW,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_DriverVersion, DEVPKEY_Device_ProblemStatus, DEVPROPTYPE,
+    DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_DriverVersion, DEVPKEY_Device_ProblemStatus, DEVPKEY_Device_Service, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{
     DEVPROPKEY, ERROR_DEVINST_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER, ERROR_KEY_DOES_NOT_EXIST,
@@ -71,9 +71,11 @@ use windows::core::{BOOL, HSTRING, Owned, PCWSTR, w};
 
 use super::SetupError;
 use super::package::{Candidate, Running, runs};
-use super::plan::{Health, Model, Node};
+use super::plan::{Health, Legacy, Model, Node};
+use super::service::SERVICE;
 use crate::identity::{CableInstance, PRODUCT};
 use crate::sessions::{self, Mic};
+use crate::variant::Variant;
 use crate::win_error::{WinError, win32_code};
 
 /// D1's start count's value in a node's hardware key (Cable.h, NF_CABLE_START_ATTEMPTS_VALUE).
@@ -201,7 +203,7 @@ impl DeviceSet {
     }
 
     /// The nodes in the set with one of our hardware IDs, with their element data.
-    pub fn ours(&self) -> Result<Vec<(SP_DEVINFO_DATA, Node)>, WinError> {
+    pub fn ours(&self, mut other_service_users: Option<&mut Vec<String>>) -> Result<Vec<(SP_DEVINFO_DATA, Node)>, WinError> {
         let mut out = Vec::new();
         for index in 0.. {
             let mut data = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
@@ -211,8 +213,18 @@ impl DeviceSet {
                 Err(e) if win32_code(&e) == ERROR_NO_MORE_ITEMS.0 => break,
                 Err(e) => return Err(WinError::new("SetupDiEnumDeviceInfo", &e)),
             }
-            // A node whose IDs can't be read isn't one we could act on anyway
-            let Some(model) = self.registry_multi_sz(&data, SPDRP_HARDWAREID).ok().and_then(|ids| Model::of(&ids)) else { continue };
+            let ids = self.registry_multi_sz(&data, SPDRP_HARDWAREID).unwrap_or_default();
+            let model = owned_node(&ids, || {
+                self.string_property(&data, &DEVPKEY_Device_DriverInfPath).is_some_and(|inf| is_cable_inf(&inf).unwrap_or(false))
+            });
+            let Some(model) = model else {
+                if let Some(users) = other_service_users.as_deref_mut()
+                    && self.string_property(&data, &DEVPKEY_Device_Service).is_some_and(|s| s.eq_ignore_ascii_case(SERVICE))
+                {
+                    users.push(self.instance_id(&data)?);
+                }
+                continue;
+            };
             let instance_id = self.instance_id(&data)?;
             let bound = self.bound(&data);
             let node = Node {
@@ -461,6 +473,9 @@ impl DeviceSet {
                 Err(e) => return Err(WinError::new("SetupDiEnumDriverInfoW", &e)),
             }
             let (inf, section) = self.driver_inf(data, &node)?;
+            if !is_cable_inf(&inf).unwrap_or(false) {
+                continue;
+            }
             let candidate = Candidate {
                 original: original_inf_name(&inf).map_err(|e| e.to_string()),
                 mics: package_mics(&inf, &section).map_err(|e| e.to_string()),
@@ -643,6 +658,48 @@ pub fn store_location(inf_path: &str) -> Result<String, WinError> {
     Ok(from_wide(&buf))
 }
 
+// ROOT\AudioCodec also identifies Microsoft's unmodified sample. An absent driver or an unrecognised INF cannot establish ownership.
+fn owned_node(hardware_ids: &[String], bound_to_our_package: impl FnOnce() -> bool) -> Option<Model> {
+    let model = Model::of(hardware_ids)?;
+    (model != Model::Legacy(Legacy::AudioCodec(Variant::Both)) || bound_to_our_package()).then_some(model)
+}
+
+/// Identify a shipped cable INF by its Models entries, even under a published `oemNN.inf` name. The pre-variant, dual-microphone
+/// build used the sample's ID too; only accept that build with its additional capture interface and its project-specific name.
+pub fn is_cable_inf(path: &str) -> Result<bool, WinError> {
+    let inf = InfFile::open(path)?;
+    let mut recognised = false;
+    for maker in inf.lines("Manufacturer") {
+        let mut section = [0u16; 256];
+        // SAFETY: live Manufacturer line in `inf`, valid current platform and output buffer.
+        unsafe { SetupDiGetActualModelsSectionW(&maker, None, Some(&mut section), None, None) }
+            .map_err(WinError::of("SetupDiGetActualModelsSectionW"))?;
+        for entry in inf.lines(&from_wide(&section)) {
+            // Reject a package that can bind unrelated devices; fields 3 and later are compatible IDs.
+            // SAFETY: `entry` belongs to the open INF.
+            if unsafe { SetupGetFieldCount(&entry) } != 2 {
+                return Ok(false);
+            }
+            let id = string_field(&entry, 2)?;
+            match Model::of(&[id]) {
+                None => return Ok(false),
+                Some(Model::Legacy(Legacy::AudioCodec(Variant::Both))) => {
+                    let section = string_field(&entry, 1)?;
+                    recognised |= section.eq_ignore_ascii_case("Audio_Device")
+                        && inf.lines("Audio_Device.I.CallMicrophone.AddReg").any(|line| {
+                            string_field(&line, 1).is_ok_and(|root| root.eq_ignore_ascii_case("HKR"))
+                                && string_field(&line, 3).is_ok_and(|key| key.eq_ignore_ascii_case("FriendlyName"))
+                                && string_field(&line, 5).is_ok_and(|name| name == "AudioCodec Call Microphone")
+                        })
+                        && package_mics(path, &section)?.contains(&Mic::Call);
+                }
+                Some(_) => recognised = true,
+            }
+        }
+    }
+    Ok(recognised)
+}
+
 /// The microphones a package makes for a hardware ID, by its INF and the install section the ID's models line names: the
 /// reference strings of the AddInterface lines in the section's `.Interfaces`, as the platform decorates it, each by
 /// [`sessions::mic_of_filter`]; in [`crate::variant::Variant::mics`]' order. Any user may read it.
@@ -680,6 +737,18 @@ impl InfFile {
             return Err(WinError { call: "SetupOpenInfFileW", code: unsafe { GetLastError() }.0 });
         }
         Ok(Self(handle))
+    }
+
+    /// Lines in one section, with SetupAPI handling INF encoding, comments, string substitutions and continuation rules.
+    fn lines(&self, section: &str) -> impl Iterator<Item = INFCONTEXT> + '_ {
+        let mut first = INFCONTEXT::default();
+        // SAFETY: the INF is open, the section name is NUL-terminated; a null key selects the first line.
+        let first = unsafe { SetupFindFirstLineW(self.0, &HSTRING::from(section), PCWSTR::null(), &mut first) }.ok().map(|_| first);
+        std::iter::successors(first, |current| {
+            let mut next = INFCONTEXT::default();
+            // SAFETY: `current` is a line of the same live INF; `next` is writable.
+            unsafe { SetupFindNextLine(current, &mut next) }.ok().map(|_| next)
+        })
     }
 
     /// The decorated install section the platform uses (`Audio_Device.NT` for `Audio_Device`).
@@ -855,5 +924,69 @@ mod tests {
         assert_eq!(package_mics(inf, "No_Such_Section").unwrap(), []);
         let missing = package_mics(r"C:\no\such\folder\x.inf", "Audio_Device").unwrap_err();
         assert_eq!(missing.call, "SetupOpenInfFileW");
+    }
+
+    #[test]
+    fn sample_and_other_oem_packages_and_devices_are_excluded_from_removal_and_migration() {
+        let folder = std::env::temp_dir().join(format!("llcable-inf-provenance-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // All fixtures have the same service and use a renamed OEM INF. A comment or a lookalike under [Strings] is not a model.
+        let header = "[Version]\nSignature=\"$Windows NT$\"\nClass=MEDIA\nClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}\n\
+                      [Manufacturer]\nExample=Models,NTamd64\n[Models.NTamd64]\n";
+        let tail = "\n[Audio_Device.NT]\nCopyFiles=AudioCopy\n[Audio_Device.NT.Services]\nAddService=AudioCodec,2,Service\n; Product=Audio_Device,ROOT\\AcxLlCable\n\
+                    [Strings]\nHint=\"ROOT\\AcxLlCable\"\n";
+        let generic = r"ROOT\AudioCodec".to_owned();
+        for (index, (models, other_sections, ours)) in [
+            ("Sample=Audio_Device,ROOT\\AudioCodec", "", false),
+            ("Codec=Audio_Device,HDAUDIO\\OTHER_CODEC", "", false),
+            ("Codec=Audio_Device,HDAUDIO\\OTHER_CODEC,ROOT\\AcxLlCable", "", false),
+            ("Sample=Audio_Device,ROOT\\AudioCodec", "Audio_Device.CallMicrophone.szPname=\"AudioCodec Call Microphone\"", false),
+            (
+                "Sample=Audio_Device,ROOT\\AudioCodec",
+                "Audio_Device.CallMicrophone.szPname=\"AudioCodec Call Microphone\"\n[Audio_Device.NT.Interfaces]\n\
+                 AddInterface={65E8773D-8F56-11D0-A3B9-00A0C9223196},Microphone1,Audio_Device.I.CallMicrophone\n\
+                 [Audio_Device.I.CallMicrophone.AddReg]\nHKR,,FriendlyName,,%Audio_Device.CallMicrophone.szPname%",
+                true,
+            ),
+            ("Both=Audio_Device,ROOT\\AudioCodec\nCall=Audio_Device_Call,ROOT\\AudioCodecCall", "", true),
+            ("Cable=Audio_Device,ROOT\\AcxLlCable", "", true),
+            ("Cable=Audio_Device,ROOT\\AcxLlCable\nOEM=Other,HDAUDIO\\OTHER_CODEC", "", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = folder.join(format!("oem{index}.inf"));
+            let path = path.to_str().unwrap();
+            std::fs::write(path, format!("{header}{models}{tail}{other_sections}\n")).unwrap();
+            let known = is_cable_inf(path).unwrap();
+            assert_eq!(known, ours, "{models}\n{other_sections}");
+            use crate::setup::plan::tests::{A_ID, B_ID, cid, legacy};
+            use crate::setup::plan::{PlanError, RemoveTarget, plan_migrate, plan_remove};
+            let nodes: Vec<_> = owned_node(std::slice::from_ref(&generic), || known)
+                .map(|model| {
+                    let Model::Legacy(old) = model else { panic!("wrong legacy model") };
+                    legacy(r"ROOT\MEDIA\0003", old)
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(plan_remove(&RemoveTarget::All, true, &[], &nodes).remove.len(), usize::from(ours));
+            let migration = plan_migrate(&nodes, &[], None, None, [cid(A_ID), cid(B_ID)]);
+            if ours {
+                assert_eq!(migration.unwrap().legacy, [0]);
+            } else {
+                assert_eq!(migration.unwrap_err(), PlanError::NothingToMigrate);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(owned_node(&[r"ROOT\AudioCodecCall".into()], || unreachable!()).is_some());
+        // Real current package, with StampInf's architecture substitution, supplied under an OEM filename.
+        let template = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../driver/src/AudioCodec/Driver/AudioCodec.inf"));
+        let text = String::from_utf16(&wide_of_bytes(&template[2..])).unwrap().replace("$ARCH$", "amd64");
+        let path = folder.join("oem130.inf");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, text).unwrap();
+        assert!(is_cable_inf(path).unwrap());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
     }
 }

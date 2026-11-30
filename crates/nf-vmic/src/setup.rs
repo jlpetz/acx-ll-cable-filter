@@ -120,6 +120,8 @@ pub enum SetupError {
     Plan(PlanError),
     Package(PackageError),
     Windows(WinError),
+    /// A different present device needs the same service our INF registers. Binding our driver could change its service image.
+    SharedService(Vec<String>),
     /// The setup's store couldn't be read or written.
     Store(WinError),
     /// The folder has no package of ours.
@@ -285,6 +287,11 @@ impl fmt::Display for SetupError {
             SetupError::Plan(e) => e.fmt(f),
             SetupError::Package(e) => e.fmt(f),
             SetupError::Windows(e) => e.fmt(f),
+            SetupError::SharedService(devices) => write!(
+                f,
+                "a different device uses the AudioCodec driver service: {}. Cable installation would reuse that service; setup stopped.",
+                devices.join(", ")
+            ),
             SetupError::Store(e) => write!(f, "the setup's store (HKLM\\{}) couldn't be read or written: {e}", store::KEY),
             SetupError::NotAPackage { folder, why } => write!(f, "{folder} has no driver package of ours ({PACKAGE_INF}): {why}"),
             SetupError::NotCompatible { device, hardware_id, package } => write!(
@@ -389,8 +396,19 @@ pub struct Present {
 
 impl Present {
     pub fn read() -> Result<Self, WinError> {
+        Self::scan(None)
+    }
+
+    /// Before installing, updating or enabling our driver, check whether its service name is already in use by someone else.
+    pub fn for_binding() -> Result<Self, SetupError> {
+        let mut others = Vec::new();
+        let present = Self::scan(Some(&mut others))?;
+        if others.is_empty() { Ok(present) } else { Err(SetupError::SharedService(others)) }
+    }
+
+    fn scan(others: Option<&mut Vec<String>>) -> Result<Self, WinError> {
         let set = DeviceSet::all_present()?;
-        let (data, nodes) = set.ours()?.into_iter().unzip();
+        let (data, nodes) = set.ours(others)?.into_iter().unzip();
         Ok(Self { set, data, nodes })
     }
 
@@ -711,7 +729,7 @@ pub fn add(
 ) -> Result<Done, SetupError> {
     let _lock = SetupLock::take(&LOCK, LOCK_WAIT, say)?;
     endpoint_map::start(map)?;
-    let present = Present::read()?;
+    let present = Present::for_binding()?;
     let entries = read_store(say)?;
     let plan = plan::plan_add(label, mics, adopt, &entries, &present.nodes, new_identity()?)?;
     // The cables a migration made whose map isn't final (their records keep the nodes they replace), this one too: in this
@@ -967,7 +985,7 @@ pub fn disable(label: &Label, say: &mut dyn FnMut(&str)) -> Result<Done, SetupEr
 /// to be the ones it had; no other cable is touched.
 pub fn enable(label: &Label, say: &mut dyn FnMut(&str)) -> Result<Done, SetupError> {
     let _lock = SetupLock::take(&LOCK, LOCK_WAIT, say)?;
-    let present = Present::read()?;
+    let present = Present::for_binding()?;
     let entries = read_store(say)?;
     let plan = plan::plan_enable(label, &entries, &present.nodes)?;
     steps::run_enable(&mut Real { present: &present }, &present.nodes, &plan, say)
@@ -981,6 +999,9 @@ pub fn stage_package(folder: &Path, say: &mut dyn FnMut(&str)) -> Result<String,
         return Err(SetupError::NotAPackage { folder: shown, why: format!("no {PACKAGE_INF} there") });
     }
     let inf_text = inf.to_str().ok_or_else(|| SetupError::NotAPackage { folder: shown.clone(), why: "the path isn't Unicode".into() })?;
+    if !devices::is_cable_inf(inf_text)? {
+        return Err(SetupError::NotAPackage { folder: shown, why: "its models do not identify a cable package".into() });
+    }
     say(&format!("Adding {inf_text} to the driver store (SetupCopyOEMInfW, no device installed)"));
     let published = devices::stage(inf_text)?;
     let original =
@@ -1005,7 +1026,7 @@ pub fn update(folder: &Path, say: &mut dyn FnMut(&str)) -> Result<Done, SetupErr
 pub fn update_with_map(folder: &Path, map: Option<&Path>, say: &mut dyn FnMut(&str)) -> Result<Done, SetupError> {
     let _lock = SetupLock::take(&LOCK, LOCK_WAIT, say)?;
     endpoint_map::start(map)?;
-    let present = Present::read()?;
+    let present = Present::for_binding()?;
     let plan: UpdatePlan = plan::plan_update(&present.nodes)?;
     for &i in &plan.unidentified {
         say(&format!("  {} has no identity: disabled and enabled with the rest, not installed", present.nodes[i].describe()));
@@ -1030,7 +1051,7 @@ pub fn migrate(
 ) -> Result<Done, SetupError> {
     let _lock = SetupLock::take(&LOCK, LOCK_WAIT, say)?;
     endpoint_map::start(map)?;
-    let present = Present::read()?;
+    let present = Present::for_binding()?;
     let entries = read_store(say)?;
     let plan = plan::plan_migrate(&present.nodes, &entries, a_mics, b_mics, [new_identity()?, new_identity()?])?;
     for &i in &plan.legacy {

@@ -1,4 +1,4 @@
-//! Exclusive loopback, including the byte-level result after retrying an incompatible stream open.
+//! Loopback through exclusive streams or through the shared engine's selected 24-in-32 device format.
 use llcable_wasapi::convert::{SampleFormat, from_mono};
 use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::WaitForMultipleObjects;
@@ -47,6 +47,18 @@ impl Clip {
         }
         Ok(Self { encoded, expected })
     }
+
+    fn shared_pcm24() -> Self {
+        // Stay below the shared engine's limiter. Both stereo lanes exercise the low valid bits and convert to float32 exactly.
+        let expected: Vec<[u8; 8]> = (0..FRAMES as i32)
+            .map(|i| {
+                let sample = |x: i32| (((x & 0x3f_ffff) - 0x20_0000) as f32 / 8_388_608.).to_le_bytes();
+                let words = [sample(i * 49_999 + 19), sample(i * 7_237 + 71)];
+                words.as_flattened().try_into().unwrap()
+            })
+            .collect();
+        Self { encoded: expected.as_flattened().to_vec(), expected }
+    }
 }
 
 struct Comparison<'a> {
@@ -93,7 +105,10 @@ impl<'a> Comparison<'a> {
 }
 
 pub(super) fn run(args: &[String]) -> Result<Verdict, String> {
-    let opts = Opts::parse(args, &["--path", "--mic"], &["--tap"])?;
+    let opts = Opts::parse(args, &["--path", "--mic"], &["--tap", "--shared-pcm24"])?;
+    if opts.flag("--shared-pcm24") && opts.flag("--tap") {
+        return Err("--tap applies to the exclusive format tests; use --shared-pcm24 on its own".into());
+    }
     let target = Target::of(&opts)?;
     let _com = Com::mta()?;
     let listed = sessions::cable_endpoints().map_err(|e| e.to_string())?;
@@ -106,6 +121,10 @@ pub(super) fn run(args: &[String]) -> Result<Verdict, String> {
     }
     let render = find_endpoint(&speakers)?;
     let capture = find_endpoint(&mic)?;
+    if opts.flag("--shared-pcm24") {
+        println!("{} -> {} (shared, DEFAULT mode)", speakers.name, mic.name);
+        return shared_pcm24(&render, &capture);
+    }
     println!("{} -> {} (48 kHz stereo exclusive)", speakers.name, mic.name);
     let mut passed = 0;
     for format in [Format::Float, Format::Pcm24] {
@@ -120,6 +139,55 @@ pub(super) fn run(args: &[String]) -> Result<Verdict, String> {
     }
     println!("\n{passed}/4 format and open-order cases passed");
     Ok(if passed == 4 { Verdict::Pass } else { Verdict::Fail })
+}
+
+fn is_device_pcm24(format: &WaveFormat) -> bool {
+    matches!(format.get_subformat(), Ok(SampleType::Int))
+        && format.get_bitspersample() == 32
+        && format.get_validbitspersample() == 24
+        && format.get_samplespersec() == 48_000
+        && format.get_nchannels() == 2
+        && format.get_blockalign() == 8
+}
+
+fn shared_pcm24(render: &wasapi::Device, capture: &wasapi::Device) -> Result<Verdict, String> {
+    // Windows normally reports float32 from GetMixFormat even when the engine runs the device at PCM24.
+    let selected = || -> Result<bool, String> {
+        let mut both_pcm = true;
+        for (role, device) in [("Playback", render), ("Recording", capture)] {
+            let format = device.get_device_format().map_err(|e| format!("{role} PKEY_AudioEngine_DeviceFormat: {e}"))?;
+            println!("{role} device format: {}", describe_format(&format));
+            both_pcm &= is_device_pcm24(&format);
+        }
+        Ok(both_pcm)
+    };
+    if !selected()? {
+        println!("INCONCLUSIVE: select 48 kHz stereo 24-in-32 PCM on both endpoints in Sound before running this check");
+        return Ok(Verdict::Inconclusive);
+    }
+    let spec = StreamSpec { mode: Mode::Default, ..StreamSpec::SHARED_FLOAT };
+    let open = |device, dir| open_client(device, dir, &spec).map_err(|e| e.to_string());
+    let mut recorder = Capture::new(open(capture, Direction::Capture)?, None).map_err(|e| e.to_string())?;
+    let mut player = Render::new(open(render, Direction::Render)?, None).map_err(|e| e.to_string())?;
+    let clip = Clip::shared_pcm24();
+    player.fill().map_err(|e| e.to_string())?;
+    recorder.start()?;
+    player.opened.client.start_stream().map_err(werr)?;
+    let result = stream(&mut player, &mut recorder, &clip, Format::Float, None);
+    if !selected()? {
+        println!("INCONCLUSIVE: the selected device format changed during the check");
+        return Ok(Verdict::Inconclusive);
+    }
+    match result {
+        Ok(report) => {
+            println!("PASS: {report}");
+            Ok(Verdict::Pass)
+        }
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            Ok(Verdict::Fail)
+        }
+    }
 }
 
 fn probe(device: &wasapi::Device, dir: Direction, format: Format) -> Result<Result<Opened, Refusal>, String> {
@@ -173,10 +241,12 @@ fn case(
         let player = start_render(first_open)?;
         (player, start_capture(retry()?)?)
     };
-    stream(&mut player, &mut recorder, clip, format, tap)
+    let report = stream(&mut player, &mut recorder, clip, format, tap)?;
+    println!("PASS {report}");
+    Ok(())
 }
 
-fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Format, tap: Option<CableId>) -> Result<(), String> {
+fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Format, tap: Option<CableId>) -> Result<String, String> {
     let mut check = Comparison::new(&clip.expected, format == Format::Pcm24);
     let mut tap = tap.map(nf_vmic::tap::RenderTap::open).transpose().map_err(|e| format!("render tap: {e}"))?;
     let mut tap_check = Comparison::new(&clip.expected, false);
@@ -248,13 +318,12 @@ fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Form
         }
         println!("PASS {FRAMES} consecutive stereo frames and both silent edges through the render tap");
     }
-    println!(
-        "PASS {FRAMES} bit-exact consecutive stereo frames; {} leading and {} trailing silent frames{}",
+    Ok(format!(
+        "{FRAMES} bit-exact consecutive stereo frames; {} leading and {} trailing silent frames{}",
         check.leading,
         check.trailing,
         if format == Format::Pcm24 { "; zero bad padding bytes, both clip limits verified" } else { "" }
-    );
-    Ok(())
+    ))
 }
 
 #[cfg(test)]
@@ -268,6 +337,25 @@ mod tests {
             assert_eq!(clip.expected.len(), FRAMES);
             assert!(clip.expected.iter().all(|frame| *frame != [0; 8]));
         }
+    }
+
+    #[test]
+    fn shared_check_requires_both_pcm_widths_and_exercises_the_low_valid_bit() {
+        assert!(is_device_pcm24(&Format::Pcm24.wave()));
+        assert!(!is_device_pcm24(&Format::Float.wave()));
+        assert!(!is_device_pcm24(&WaveFormat::new(32, 32, &SampleType::Int, 48_000, 2, None)));
+        let clip = Clip::shared_pcm24();
+        let mut odd = [0; 2];
+        for &frame in &clip.expected {
+            for (i, &bytes) in frame.as_chunks::<4>().0.iter().enumerate() {
+                let sample = f32::from_le_bytes(bytes);
+                let code = sample * 8_388_608.;
+                assert_eq!(code.fract(), 0.);
+                assert!(sample.abs() <= 0.25);
+                odd[i] += code as i32 & 1;
+            }
+        }
+        assert_eq!(odd, [FRAMES as i32 / 2; 2]);
     }
 
     #[test]

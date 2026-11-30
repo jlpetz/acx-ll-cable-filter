@@ -203,13 +203,13 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ---
 
 ### 18. [release] Packaging, signing, licences and the user setup guide
-**Priority**: Low | **Status**: notes.
-- Windows 11, an x86-64-v3 CPU (owner, 2026-10-28; the exes refuse others, exit code 5), plus the Windows App Runtime (per-user, `--quiet`). Before a release: `tools/check_cpu_gate_asm.py` on both exes' asm, and after every toolchain update. Signing: Artifact Signing takes only individuals in the US or Canada; otherwise an organisation or an OV certificate. Unsigned builds get SmartScreen/Defender trouble.
+**Priority**: High for tester builds | **Status**: the GitHub tester workflow builds the x64 apps, helper executables, sample CLAP and a test-signed driver. It packages a ZIP, checksum, public test certificate and licence notices. See `doc/tester-build.md` for downloads and installation.
+- Tester target: Windows 11 24H2 or newer, x86-64-v3, x64 VC++ runtime and Windows App Runtime for the GUIs. The release workflow checks startup assembly with `tools/check_cpu_gate_asm.py`.
 - Large-page setup: the installer runs elevated once and grants `SeLockMemoryPrivilege` to the user (as TMR's `--setup-large-pages` does); it takes effect at the next sign-in (#6).
 - A NOTICE file for every model's code and weights licence, and known patents (#7).
 - User guide: VB-Cable latency ~1440-1536 samples, cable format 48 kHz; Sound → Communications "Do nothing"; turn off Discord/Teams NS and AEC; avoid Bluetooth headsets.
 - Open: ship the console launcher `noise-filter-cli.exe` as `noise-filter.com` too? A plain `noise-filter ...` then works in terminals, but Win+R and Start search pick the .com and flash a console.
-**Next**: when a release nears.
+**Next**: try the GitHub ZIP on a clean Windows 11 test PC. The production installer and signing purchase are deferred until closer to release (owner, 2026-11-30).
 **Detail**: `doc/todo/18-release.md`
 
 ---
@@ -217,16 +217,15 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ### 19. [driver] Our own virtual mic
 **Priority**: High | **Status**: all installed cables are discoverable. A and B run independently with two outputs each. Both GUIs can select a direct target and v2 can feed several. The SDK and mixer can tap a cable’s playback independently of its recording feed (TODO 24). Setup: `driver/README.md`.
 - Owner's criteria: latency and quality at least VB-CABLE's; controllable from inside the app; open source others can reuse.
-- Microsoft documents attestation for testing and HLK/WHCP for retail Windows Update. Confirm the production signing path before public release (TODO 23). The dev VM uses test signing.
-- Based on Microsoft's ACX AudioCodec sample and low-latency-audio. The driver-base notes cover the source licenses and toolchain. The owner has the Microsoft report draft in TODO 22.
-- The VM spike passed checks 1–7, including bit-exact ring capture, concurrent recorders, counted handoff skips, hour soaks at 128 and 96 frames, and Verifier after the removal fix (1a0353d). Exclusive float32 and 24-in-32 loopback now pass bit-exactly on both outputs, including mismatch retries and the app's PCM fallback. Shared device-format changes and physical Windows 11 remain open.
+- Built on Microsoft's ACX AudioCodec sample and low-latency-audio. The driver-base notes cover licences and tools. TODO 23 covers certification and TODO 22 the Microsoft report.
+- The VM passed the seven spike checks, hour soaks at 128 and 96 frames, and exclusive float32 and 24-in-32 on both outputs. B also passed shared 24-in-32 with 24,000 exact stereo frames. The shared recorder and direct feed refused a format conflict in either start order. Original endpoint formats were restored.
 - Latency (2026-11-23): speakers to mic by the device stamps 1.91 ms, Call Microphone 1.62, VB-CABLE 50-62; the ring to the recorder in the spike file's table.
-- Windows shared Communications capture passed on both outputs at 48 kHz mono PCM16, including stereo downmix. Median ring-to-recorder delivery with one packet of fill was 9.65 ms on Out and 4.59 ms on Out-5ms. A RAW helper started first made Out slower in this test.
+- Shared Windows Communications capture passed on both outputs, including stereo to mono PCM16. One packet of fill delivered to Out in 9.65 ms and Out-5ms in 4.59 ms (median).
 - Under Verifier, A recorded bit-exactly through B's disable/enable and removal/re-add. All three IDs survived disable and changed on uninstall. Both replacement microphones opened by CableId and role (6a9cc7e, ed38955).
 - Windows Sound on the dev box shows `LLCable-<label> In`, `Out` and `Out-5ms` with directional icons. An in-place package update also changed the Windows endpoint IDs. The per-cable design records the upgrade and audio checks.
 - Fixed the 415-frame Media Player startup loss on the dev VM. The installed driver passed 100 restarts and 16 full plays. Release checks require zero unexplained loss, including clip edges (spike notes).
 - Sound-panel disable and microphone variant switches passed on the VM, including bit-exact recordings and restoring default roles across new endpoint IDs.
-**Next**: real standard-user UAC and physical latency/CPU tests. Aggregate diagnostics and restricted-token permissions passed on both cables. At the owner’s next planned reboot, check Z endpoint reuse and the scheduled Verifier settings. The Windows packet restamp remains in TODO 22.
+**Next**: (1) Sign in as a real standard user and check diagnostics, broker consent and session isolation. (2) Measure latency, CPU and format negotiation on physical Windows 11, including the remaining matched direct-ring versus WASAPI comparison at 160 frames and at 96 if supported. (3) At the owner’s next planned reboot, remove and re-add throwaway cable Z across the restart and compare its Windows endpoint IDs. Verifier/HLK and the Windows timestamp report are tracked in TODO 23 and 22.
 **Detail**: `doc/todo/19-per-cable-design.md`, `doc/todo/19-virtual-mic-ude.md`, `doc/todo/19-driver-base-2026-10-28.md`, `doc/todo/19-spike-2026-11-20.md`
 
 ---
@@ -251,11 +250,11 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ---
 
 ### 23. [driver] Pre-release driver validation
-**Priority**: High (before release) | **Status**: open; the owner agreed 2026-11-23 to a validation phase with HLK; the scope and order are ours.
+**Priority**: High before public release | **Status**: the dev box passed both Windows 11 static-analysis profiles and three standalone WDK tests on cable B, including I/O before and after a disable/enable. Formal HLK testing is still open.
 - Driver Verifier rounds beyond `/standard` (which stays on in development): kernel synchronization delay fuzzing, low resources simulation, code integrity, additional DDI compliance, force pending I/O with invariant MDL checking, power framework delay fuzzing.
 - Every Release package now gates signing on x64 ApiValidator. The shared KMDF control device passed removal, last-cable restart, stale-handle and access checks under standard Verifier on 2026-11-30. A recorded 1,248,000 bit-exact stereo frames while another cable was removed and re-added.
-- Remaining validation includes the HLK Device Fundamentals and applicable audio tests, further KMDF Verifier rounds, CodeQL's driver queries and the owner's physical Windows 11 machines.
-**Next**: agree the order with the owner once the driver's feature set settles; code integrity at the owner's next reboot.
+- The 24H2 and 25H2 CodeQL suites covered all 15 driver compilation units and reported zero must-fix findings. The detail file records the 3 and 64 advisory findings, their review, and the commands to generate each target's Driver Verification Log. CI repeats both profiles for driver changes and tester release tags.
+**Next**: run the matching Static Tools Logo, Device Fundamentals and applicable Audio playlists on a Windows 11 target with a separate HLK controller. Keep the `.hlkx` results. Additional Driver Verifier rounds start with code integrity at the owner’s next reboot. These tests can precede a production signing purchase.
 **Detail**: `doc/todo/23-driver-validation.md`
 
 ---

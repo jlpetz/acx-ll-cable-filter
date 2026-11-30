@@ -24,8 +24,7 @@ Not for us: NDIS/WiFi, VM switch, port/miniport checking; IRP logging is a diagn
   device's IOCTLs. The last matters most here: the driver takes memory and requests from user mode.
 - The HLK audio tests that apply to a virtual endpoint.
 - KMDF's own verifier (WDF Verifier: handle tracking, fault injection).
-- CodeQL with Microsoft's Windows driver queries remains open. `Build-Driver.ps1` runs InfVerif on every configuration.
-  Since 2026-11-30 every Release package, including `-NoSign`, must pass the WDK's x64 ApiValidator before signing. The
+- `Build-Driver.ps1` runs InfVerif on every configuration. Every Release package, including `-NoSign`, must pass the WDK's x64 ApiValidator before signing. The
   packaged driver passed with the matching x64 universal DDI and module lists. A desktop-only import and a missing tool
   each failed the gate on the dev box.
 - Physical Windows 11 machines (the owner's).
@@ -34,6 +33,55 @@ Not for us: NDIS/WiFi, VM switch, port/miniport checking; IRP logging is a diagn
   the handle. A new cable can claim the public name while an old handle remains open. See the
   [documented deletion order](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/using-control-device-objects#deleting-a-control-device-object)
   and [Microsoft's sideband control-device sample](https://github.com/microsoft/Windows-driver-samples/blob/main/general/toaster/toastDrv/kmdf/filter/sideband/filter.c).
+
+## Windows 11 driver static analysis, 2026-11-30
+
+The dev box rebuilt the x64 Release solution under both Microsoft WHCP profiles. The CodeQL databases contain all 15 C++ translation units, including
+the common library. `InfVerif /h` passed on the generated INF. The matching Driver Verification Log (DVL) generators consumed the full SARIF.
+
+| Windows profile | CLI | Full suite | Must-fix subset | Advisory results | Must-fix results |
+|---|---|---:|---:|---:|---:|
+| 24H2 | 2.15.4 | 45 | 7 | 3 | 0 |
+| 25H2 | 2.20.1 | 95 | 31 | 64 | 0 |
+
+Review of the three advisory groups:
+
+- Both suites flagged padding in `NF_CONTROL_CONTEXT` and `ACX_RTPACKET`. Both allocations use `ExAllocatePool2(POOL_FLAG_NON_PAGED, ...)`, which
+  zeroes the whole allocation, including padding. [Microsoft's pool allocation contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepool2)
+- The 24H2 IRQL result and one of 25H2's 56 IRQL results trace `TransitionDpc` from a hypothetical passive-level entry. The driver registers it with
+  `KeInitializeDpc` and schedules it with `KeInsertQueueDpc`. The other 55 reports give a preceding IRQL of 15, including lock releases and helpers
+  invoked with the stream lock held. Review found no matching low-IRQL caller. Keep the SARIF for comparison after lock or callback changes.
+- The six remaining 25H2 results point to three floating-point restore sites in the sample's `ToneGenerator.cpp` and `WaveReader.cpp`. Each checks the
+  save result and restores on the same thread. The reviewed code between save and restore contains no unbalanced IRQL change. All results are retained.
+
+`driver/scripts/Test-DriverStatic.ps1 -Target 25H2 -OutputDirectory <new-directory>` runs one profile. Use `24H2` for the other. The
+`Driver static validation` workflow runs both on driver changes and release tags. It archives `AudioCodec.sarif`, the separate `mustfix.sarif` and
+`AudioCodec.DVL.XML`. A truncated query set or missing compilation unit fails the job. The build uses the project's current WDK. DVL generation
+uses the release-matched Microsoft WDK tool from NuGet (26100.1882 for 24H2, 28000.1761 for 25H2). The newer 28000.2526 generator expected rules
+absent from the published profiles and marked 59 and five rules skipped, respectively. [WHCP version matrix and suites](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/static-tools-and-codeql)
+
+Formal acceptance still requires running the target's Static Tools Logo test and applicable Device Fundamentals and Audio playlists with a test-signed
+candidate. Stage the matching XML at `%SystemDrive%\DVL` on the Windows 11 test client. Use a separate HLK controller, record its kit and playlist
+versions and retain the `.hlkx` results. Microsoft's 25H2 waiver for a DVL version mismatch is specific to the May 2026 kit. The lab can run before
+buying a production signing certificate. [DVL guidance](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-driver-verification-log) ·
+[Static Tools Logo test](https://learn.microsoft.com/en-us/windows-hardware/test/hlk/testref/6ab6df93-423c-4af6-ad48-8ea1049155ae) ·
+[HLK prerequisites](https://learn.microsoft.com/en-us/windows-hardware/test/hlk/getstarted/windows-hlk-prerequisites)
+
+## Standalone Device Fundamentals on the installed driver, 2026-11-30
+
+Scoped Microsoft's x64 TAEF/WDTF tests to cable B's exact PnP instance on the Server 2025 dev box. Each command returned one pass and zero failures.
+
+| WDK test DLL | What it exercised |
+|---|---|
+| `Utility_DeviceStatusCheck.dll` | Windows reported device problem code 0. |
+| `Devfund_Device_IO.dll` | Five seconds of the WDTF generic Simple I/O plug-in on B. |
+| `Devfund_PNP_DisableEnable_With_IO_BeforeAndAfter_wlk_basic.dll` | Five minutes of I/O, one disable/enable cycle, then another five minutes of I/O. |
+
+Afterward A and B were present and healthy, B In and Out had their original float32 formats, and all six Windows default device assignments matched
+the starting state. These runs exercised device I/O and PnP. The separate shared-format audio test in TODO 19 covered the samples themselves.
+The reboot-capable `Devfund_PnPDTest_WLK_Functional` variant was reported **blocked** by TAEF and awaits a planned restart. The official
+Windows 11 Audio and Device Fundamentals playlist results and `.hlkx` still require the HLK lab.
+[Running Device Fundamentals tests from the command line](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/run-devfund-tests-via-the-command-line)
 
 ## Shared control device under Verifier, 2026-11-30
 
