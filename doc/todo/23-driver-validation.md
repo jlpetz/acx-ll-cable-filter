@@ -24,16 +24,49 @@ Not for us: NDIS/WiFi, VM switch, port/miniport checking; IRP logging is a diagn
   device's IOCTLs. The last matters most here: the driver takes memory and requests from user mode.
 - The HLK audio tests that apply to a virtual endpoint.
 - KMDF's own verifier (WDF Verifier: handle tracking, fault injection).
-- CodeQL with Microsoft's Windows driver queries (what driver certification runs); ApiValidator on for release builds
-  (`Build-Driver.ps1` turns it off today); InfVerif (already run by every build).
+- CodeQL with Microsoft's Windows driver queries remains open. `Build-Driver.ps1` runs InfVerif on every configuration.
+  Since 2026-11-30 every Release package, including `-NoSign`, must pass the WDK's x64 ApiValidator before signing. The
+  packaged driver passed with the matching x64 universal DDI and module lists. A desktop-only import and a missing tool
+  each failed the gate on the dev box.
 - Physical Windows 11 machines (the owner's).
-- The per-cable driver's control devices (TODO 19, Astra's review, 2026-11-25): removing one cable deletes its KMDF
-  control device while other cables' devices live, which departs from Learn's documented deletion order ("Using Control
-  Device Objects"). A pass of the removal runs under Verifier shows this build's behaviour, not that it is supported:
-  before release, confirm the lifetime arrangement (WDF's source, or Microsoft) or move to the design's fallback, one
-  shared control device routing requests by cable id (`19-per-cable-design.md`).
+- The driver uses one shared KMDF control device with a queue and stable public path per cable. Its last PnP device
+  deletes the shared control device during cleanup. The file context holds its original cable binding for the life of
+  the handle. A new cable can claim the public name while an old handle remains open. See the
+  [documented deletion order](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/using-control-device-objects#deleting-a-control-device-object)
+  and [Microsoft's sideband control-device sample](https://github.com/microsoft/Windows-driver-samples/blob/main/general/toaster/toastDrv/kmdf/filter/sideband/filter.c).
 
 ## Dev-box rules that carry over
 - Commit and `sync` before every install; never install over a build with a removal bug while Verifier is on.
 - Never stop a process with Git Bash's `kill` or `pkill`, nor `taskkill /T` (2026-11-23: a bash kill ended services.exe's
   tree and bugchecked the box, 0xEF): stop test processes by image name.
+
+## Holding a diagnostics handle across the last cable restart
+
+From an elevated PowerShell in the repository root, with A and B installed, enabled and idle, run the following.
+It disables A then B, holds an old B diagnostics handle across the restart, and enables B then A. A fresh B handle must
+work while the old handle continues to report removal. The test restores the original enabled state on failure. The
+PowerShell wrapper saves the six Windows default audio roles and verifies them after the test.
+
+```powershell
+. .\driver\scripts\Set-DefaultAudio.ps1
+$defaults = foreach ($flow in 0,1) { foreach ($role in 0..2) {
+    $id = [NfPolicyConfig]::GetRole($flow, $role)
+    if (!$id) { throw "A default for flow $flow, role $role is missing. Stopped before changing the cables." }
+    [pscustomobject]@{ Flow=$flow; Role=$role; Id=$id }
+} }
+$optIn = $env:LLCABLE_TEST_CYCLE_AB
+try {
+    $env:LLCABLE_TEST_CYCLE_AB = '1'
+    cargo test -p nf-vmic --lib device::lifetime_test::last_cable_restart_keeps_old_diagnostics_retired -- --ignored --exact --nocapture
+    if ($LASTEXITCODE) { throw "The live regression failed (exit $LASTEXITCODE)." }
+} finally {
+    $env:LLCABLE_TEST_CYCLE_AB = $optIn
+    $missed = foreach ($d in $defaults) {
+        try {
+            if ([NfPolicyConfig]::GetRole($d.Flow, $d.Role) -ne $d.Id) { [NfPolicyConfig]::SetRole($d.Id, $d.Role) }
+            if ([NfPolicyConfig]::GetRole($d.Flow, $d.Role) -ne $d.Id) { $d }
+        } catch { $d }
+    }
+    if ($missed) { $missed | Format-Table; throw "Restore the default roles shown above." }
+}
+```

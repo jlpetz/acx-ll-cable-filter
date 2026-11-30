@@ -160,7 +160,8 @@ Reading it against the engine test (the report's "compare with" line says the sa
   packets' QPC stamps (the engine's tap is stamped from the mic packets' QPC too). But cable-only records with the test's own
   shared-mode event capture at the default period, while the engine's mic opens with IAudioClient3's low-latency period and RAW
   when it can. If VB-CABLE's stamps depend on the client's period, cable(A) can differ from the input path for that alone:
-  compare the periods on the two reports' conditions lines. A low-latency capture option for cable-only would test it.
+  compare the periods on the two reports' conditions lines. Since 2026-11-30 `--capture-period-frames N` can request
+  the recorder's period explicitly.
 
 ## The readout against the sweeps, with our driver as the reference (2026-11-23)
 The 2026-11-01 runs' parts didn't add up: the readout + the chain + the output cable alone came to 8-10 ms more than the
@@ -198,7 +199,7 @@ mic CABLE-A, the chain 10 ms (RNNoise), 5 sweeps a run.
   the first block (padding 96 or 576). An exclusive output starts as before: it counts its own silence.
 - Left: the sweeps themselves now spread 60.1-66.4 ms from run to run (65.7-68.7 before); the readout's budget, now right,
   can say which part moves (the cables' bursty mic delivery, the engine's phase). And the 2 ms with exclusive output, set
-  against the shared cable-alone figure (`--cable-only` can't open an exclusive probe yet).
+  against the shared cable-alone figure. The matched exclusive probe below closes that comparison.
 - **The spread, measured (2026-11-23 evening, `nf-scratch/latency/spread.sh`: 8 runs each; VB-CABLE A as the mic cable,
   our driver as the output cable, passthrough; blocks saved per run).** App + output cable, the runs' medians:
 
@@ -271,7 +272,31 @@ mic CABLE-A, the chain 10 ms (RNNoise), 5 sweeps a run.
   in the first trace showed the same 32 yields during the exclusive write. No other audio test or build ran during capture.
 - The historical blocks have no stacks. Their behavior matches the reproduced audio-thread hold. The earlier statistics IOCTL trace
   separately caught Force IRQL memory trimming. The mixer writes its direct cable feed through mapped memory. Leave its buffering
-  and Verifier settings as they are. The exclusive figure against an exclusive cable-only probe and the physical-device tests remain.
+  and Verifier settings as they are. Physical-device tests remain.
+
+### Matched exclusive cable-only probe (2026-11-30)
+
+The dev box ran the legacy WASAPI passthrough route at its starting output target, with VB-CABLE A as the exclusive mic.
+The cable-only probe then opened each destination at the **same playback period and format** the route got. Capture
+was shared at 480 frames (10 ms). Each run had five correlated sweeps. Reversing the cable and mode order gave the second
+cable-only median. All 45 cable-only sweeps were valid, including the separate 128-frame recorder run.
+
+| Destination at 48 kHz | Shared cable-only, run medians | Exclusive cable-only, run medians | Legacy app + output cable, run medians |
+|---|---:|---:|---:|
+| LLCable-A, exclusive 160 frames, float32 | 1.66, 1.90 ms | 0.69, 0.79 ms | 38.41, 37.93 ms |
+| VB-CABLE, exclusive 96 frames, PCM16 | 52.76, 55.02 ms | 29.11, 29.78 ms | 94.50, 59.20 ms |
+
+On LLCable, the second route's 27.28 ms readout + 10 ms chain offset + independently measured 0.69–0.79 ms
+accounts for its 37.93 ms sweep within 0.14 ms. The same calculation using the first route's 27.94 ms readout
+agrees with its 38.41 ms sweep within 0.32 ms. On VB-CABLE the readouts were 23.95 and 24.17 ms, with the same
+10 ms chain offset. The two output-path medians differed by 35.30 ms. Independent cable-only measurements do not
+explain that variation. No mic glitches, output underruns, zeros, drops or re-anchors were reported in either route.
+
+Reproduce with `latency --cable-only --probe <playback> --capture <recording> --exclusive-probe-frames <160-or-96> --reps 5`.
+Omit the exclusive flag for the shared comparison. Adding `--capture-period-frames 128` on LLCable gave 0.80 ms at a
+confirmed 2.67 ms recorder period. The 16-frame exclusive request failed with exit 2 as expected. Cable-only measures
+from the playback sample's AudioClock time to the recording sample's packet timestamp. For the time when the recording
+app can actually read its packet, use the ring-write-to-recorder marker test in TODO 19.
 
 ## Budget (built and run 2026-11-01)
 The readout now comes split into where each block's first sample spends its time (engine.md, "The latency budget", has the
@@ -402,10 +427,8 @@ same day:
   target", or "down from" it), as a strike or a timed-out `--settle` reads the same as a run's first two minutes. The
   18.1 ms row above is the settled one; an unsettled run should read about the "both exclusive" row's 24.8.
 - The echo test's default delay (25 ms) is over the exclusive mic's floor (about 20 ms, #10).
-- `latency --cable-only` times both ends in shared mode, while the product now renders into the output cable exclusively
-  (and the A/B shows exclusive mode changes the cable's own transit: app + output cable fell 52 ms against the readout's 30).
-  So cable-only compares the cables' shared paths; how a cable does as the product's output is the full `--mode virtual`
-  run's app + output cable with that cable as the output.
+- The original `latency --cable-only` measurements used shared playback and capture. The 2026-11-30 measurements above
+  use `--exclusive-probe-frames N` to match the full `--mode virtual` run's playback conditions.
 
 **The latency options** (built 2026-11-01, each opt-in then so a live A/B could compare them; engine.md, "Exclusive mode"
 and "The output target"). What each should take off the cables' readout of 64 ms (mic 16.4 + wait 0 + queue 22.2 + render

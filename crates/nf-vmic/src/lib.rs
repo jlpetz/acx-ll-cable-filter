@@ -1,8 +1,8 @@
 //! nf-vmic: the app's side of noise-filter's virtual cables, ACX-LL-Cable (TODO 19, spike check 4; the per-cable design,
 //! doc/todo/19-per-cable-design.md).
 //!
-//! Every cable is a device node of the one driver package (driver/src), with its own control device, `\\.\AcxLlCable_<id>`,
-//! named from the cable's identity. An app hands a cable's control device a ring of 48 kHz float32 stereo frames in one pending
+//! Every cable is a device node of the one driver package (driver/src), with its own control path, `\\.\AcxLlCable_<id>`,
+//! named from the cable's identity. An app gives that cable a ring of 48 kHz float32 stereo frames in one pending
 //! `METHOD_OUT_DIRECT` IOCTL; that cable's microphones ("Microphone (ACX-LL-Cable A)") then deliver what the app writes there,
 //! sample for sample, until the request ends. The protocol is `driver/src/Shared/nf_vmic.h`.
 //!

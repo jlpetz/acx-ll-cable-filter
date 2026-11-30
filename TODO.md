@@ -154,7 +154,8 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - Latency options (2026-11-01), the defaults since 2026-11-02 (owner: the lowest latency by default, with switches to turn each off, e.g. for recording the raw mic): exclusive output (2 ms), exclusive mic (3.33 ms), adaptive output target. Readout 64.9 ms shared, 34.6 exclusive output, 24.8 both, 18.1 both + adaptive (app path 28 ms with the chain); no glitches in 30-60 s takes.
 - Three 30-minute soaks (2026-11-02/03): readout about 20 ms, one output underrun each at 110-128 s; the flight recorder (e6a2624) shows VB-CABLE's output clock stalling about 3 ms then, with the thread, the mic and our queue fine. The first walk waits for a second window since b53a965.
 - The report flags disturbed sweeps. The direct route measured 18.2–18.4 ms app plus cable at 128 frames. On 2026-11-29 a kernel trace reproduced the legacy exclusive-output hold. WDF Verifier's lock and unlock checks yielded the audio thread for 15.25 ms of a 15.73 ms wake. The earlier statistics IOCTL stall had a separate Verifier stack.
-**Next**: compare against an exclusive cable-only probe and measure acoustic latency on physical hardware. The short-packet path remains deferred until a packet-capable stage is introduced into the legacy host. The owner chose option B, live switching.
+- The matched exclusive probe ran on 2026-11-30. LLCable-A's independent 0.69–0.79 ms sample transit accounts for the legacy path's 37.93 ms sweep within 0.14 ms. VB-CABLE measured 29.11–29.78 ms, with more variation on the full route.
+**Next**: measure acoustic latency on physical hardware. The short-packet path remains deferred until a packet-capable stage is introduced into the legacy host. The owner chose option B, live switching.
 **Detail**: `doc/todo/13-latency-measurement.md`
 
 ---
@@ -252,7 +253,8 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ### 23. [driver] Pre-release driver validation
 **Priority**: High (before release) | **Status**: open; the owner agreed 2026-11-23 to a validation phase with HLK; the scope and order are ours.
 - Driver Verifier rounds beyond `/standard` (which stays on in development): kernel synchronization delay fuzzing, low resources simulation, code integrity, additional DDI compliance, force pending I/O with invariant MDL checking, power framework delay fuzzing.
-- The HLK's Device Fundamentals tests (PnP, sleep and reboot cycles, concurrent I/O, penetration tests fuzzing the control device's IOCTLs) and the audio tests that apply; KMDF's verifier; CodeQL's driver queries; ApiValidator on for release builds; physical Windows 11 machines (the owner's).
+- Every Release package now gates signing on x64 ApiValidator. The driver keeps one KMDF control device until the last cable's PnP cleanup. Each open handle stays bound to its original cable.
+- Remaining validation includes the HLK Device Fundamentals and applicable audio tests, further KMDF Verifier rounds, CodeQL's driver queries and the owner's physical Windows 11 machines.
 **Next**: agree the order with the owner once the driver's feature set settles; code integrity at the owner's next reboot.
 **Detail**: `doc/todo/23-driver-validation.md`
 

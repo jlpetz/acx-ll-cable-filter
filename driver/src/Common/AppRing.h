@@ -11,7 +11,7 @@ Abstract:
 
     The entry points the stream engine (Common\StreamEngine.cpp), the device (AudioCodec\Driver\Device.cpp) and the control
     device (AudioCodec\Driver\Control.cpp) share: a cable's event logs, the records of its app ring's copy, its timer
-    statistics and capture-timestamp trace, and its control device's life. A cable's state is Shared\Cable.h's, in its
+    statistics and capture-timestamp trace, and its control binding's lifetime. A cable's state is Shared\Cable.h's, in its
     device's context (TODO 19, the per-cable design). The protocol is Shared\nf_vmic.h.
 
     Include after public.h: it has no include guard, and this file uses its NF_CABLE, LOOPBACK_RING and the WDF types.
@@ -27,7 +27,7 @@ Environment:
 #include "nf_vmic.h"
 
 //
-// The one driver-wide variable (the per-cable design, section 5): stream serials unique across cables within a driver load, so
+// The stream serial (the per-cable design, section 5) is unique across cables within a driver load, so
 // "A #17" and "B #17" can't both exist and a merged log stays unambiguous. A label, not a counter: it doesn't reset.
 //
 extern volatile LONG            g_NfStreamSerial;                   // the last stream serial given (NF_VMIC_EVENT.Stream); interlocked
@@ -274,14 +274,19 @@ NfVmicLoadAcquire64(
 }
 
 //
-// A cable's control device (AudioCodec\Driver\Control.cpp; the per-cable design, section 3). noinline: called from PAGE code
+// Cable control and binding lifetime (AudioCodec\Driver\Control.cpp; the per-cable design, section 3). noinline: called from PAGE code
 // (Codec_EvtBusDeviceAdd, Codec_EvtDeviceContextCleanup's callers) and each takes the ring's spin lock, which inlined into PAGE
 // code would be pageable code at DISPATCH_LEVEL (as StreamEngine.h's LoopbackRenderPass says).
 //
 
-// Makes the cable's control device, Cable->DeviceName with the link Cable->LinkName (both set by the caller, from the identity).
-// A failure costs the feed only: it is reported, kept in Cable->ControlStatus and returned, and the cable plays on as a plain
-// cable. Cable->Ring.History must be allocated first: no ring can be published without it.
+__drv_requiresIRQL(PASSIVE_LEVEL)
+NTSTATUS NfVmic_InitializeControl(_In_ WDFDRIVER Driver);
+
+__drv_requiresIRQL(PASSIVE_LEVEL)
+NTSTATUS NfVmic_CreatePnpDevice(_Inout_ PWDFDEVICE_INIT* Init, _In_ PWDF_OBJECT_ATTRIBUTES Attributes, _Out_ WDFDEVICE* Device);
+
+// Publishes this cable's paths and queue on the shared device once its ring and diagnostics are initialized.
+// A failure costs the feed only: it is reported, kept in Cable->ControlStatus and returned, and the cable plays on as a plain cable.
 __declspec(noinline)
 __drv_requiresIRQL(PASSIVE_LEVEL)
 NTSTATUS
@@ -290,12 +295,14 @@ NfVmic_CableAdd(
     _Inout_ PNF_CABLE   Cable
 );
 
-// Ends the cable's feed and deletes its control device, in the design's order: Removing set, the link deleted (if this binding
-// made it), the queue purged (the pending ATTACH ends with STATUS_DEVICE_REMOVED), the rundown waited for, the device deleted.
-// From the device's context cleanup, before the cable's memory goes; whatever Codec_EvtBusDeviceAdd got to.
+// Unpublishes this cable's names, purges its pending requests and drains callbacks before the caller frees its buffers.
 __declspec(noinline)
 __drv_requiresIRQL(PASSIVE_LEVEL)
 VOID
 NfVmic_CableCleanup(
     _Inout_ PNF_CABLE   Cable
 );
+
+// Last action in the PnP device's EvtCleanup callback. The last PnP device deletes the shared control device.
+__drv_requiresIRQL(PASSIVE_LEVEL)
+VOID NfVmic_PnpCleanup(_Inout_ PNF_CABLE Cable);

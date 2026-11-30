@@ -14,28 +14,13 @@ Abstract:
     CCaptureStreamEngine::AppRingCapturePass (Common\StreamEngine.cpp); the cable's state is Shared\Cable.h's, in its PnP
     device's context.
 
-    One control device per cable (doc/todo/19-per-cable-design.md, section 3), named from the cable's identity:
-    \Device\AcxLlCable_<id>, link \DosDevices\AcxLlCable_<id>, opened from user mode as \\.\AcxLlCable_<id>, <id> the identity's
-    36 lower-case characters. Made in the cable's AddDevice (NfVmic_CableAdd) and deleted in its context cleanup
-    (NfVmic_CableCleanup): no state is shared between cables, so there is no device count and no driver-wide lock.
+    All cables use one KMDF control device. Each cable publishes a namespace entry under its existing NT and DOS paths.
+    A file open binds to this incarnation of the cable and its own I/O queue. Removing a cable unpublishes its names, purges
+    its queue and drains callbacks before the PnP context goes. An old file retains the closed binding until the file dies.
+    The audio paths do not consult this directory.
 
-    Lifetime. The framework destroys a deleted control device only once the last handle to it closes (WDF source:
-    FxDevice::DeleteObject defers it until FxPkgGeneral::CanDestroyControlDevice sees that device's own open-handle count reach
-    zero), while the cable it serves lives in the PnP device's context, which goes with the binding. So each control device
-    carries a rundown guard (NF_CONTROL_CONTEXT): every callback takes rundown protection before it touches the cable, and the
-    cleanup waits for the guard after purging the queue, so a callback on a lingering deleted control device (a handle's
-    cleanup) is refused and touches nothing. The ring used to be a static for exactly that reason.
-
-    Learn, Using Control Device Objects, "Deleting a Control Device Object": "the driver must not delete the control device
-    objects until after the framework has deleted the other device objects". Deleting one cable's control device while other
-    cables' PnP devices live departs from that wording. Ours (the per-cable design, section 14, risk 3): WDF deletes per object
-    (FxDevice::DeleteObject deletes the WDM device object at once and defers the framework object's destruction on that device's
-    own handle count; nothing in it is driver-wide), so the rule reads as being about unload order. The gate is S0a's removal
-    runs under Verifier; the fallback is one control device for the whole driver with a per-cable namespace.
-
-    The symbolic link is made and deleted by hand, and only by the binding that made it (NF_CABLE.LinkCreated), so a binding
-    whose name collided never deletes another binding's link: a handle still open on an old binding's control device would
-    otherwise hold the name across a disable and enable (the framework deletes a link it made only when it destroys the device).
+    The last PnP device's EvtCleanup deletes the shared control device, as required by Learn, Using Control Device Objects.
+    A later first cable gets a new control device with a distinct internal name even if an old file is still open.
 
     Nothing here is pageable: the cancel routine runs at up to DISPATCH_LEVEL, and every function takes the ring's spin lock.
 
@@ -48,6 +33,7 @@ Environment:
 #include "public.h"
 #include "AppRing.h"
 #include "RenderTap.h"
+#include "cpp_utils.h"
 
 //
 // Interactive users may read aggregate diagnostics. ATTACH and the legacy engineering trace require write access.
@@ -58,28 +44,44 @@ DECLARE_CONST_UNICODE_STRING(g_NfVmicSddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;
 // Each control-device file object's context (zeroed by the framework). CleanedUp: its EvtFileCleanup has run, so no ring may be
 // published on it any more (NfVmic_Attach says why). Set and read under its cable's app ring lock.
 //
+struct NF_CONTROL_CONTEXT;
+typedef NF_CONTROL_CONTEXT* PNF_CONTROL_CONTEXT;
+
 typedef struct _NF_VMIC_FILE_CONTEXT {
+    PNF_CONTROL_CONTEXT Binding; // immutable after successful CREATE, referenced until framework file destruction
     BOOLEAN CleanedUp;
 } NF_VMIC_FILE_CONTEXT, *PNF_VMIC_FILE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NF_VMIC_FILE_CONTEXT, NfVmicGetFileContext);
 
 //
-// Each control device's context (non-paged, as every framework context is: Learn, Framework Object Context Space). It can
-// outlive the cable: a deleted control device lives until its last handle closes. Every callback takes Rundown's protection
-// before it reads Cable, and NfVmic_CableCleanup waits for it before the cable's memory goes; after that wait no protection is
-// granted again, so a late callback touches nothing but its own request.
+// Installed in the directory while the binding is reachable. References own the nonpaged allocation. Rundown guards
+// accesses to the PnP context and queue regardless of how long a file stays open after the cable is removed.
 //
-typedef struct _NF_CONTROL_CONTEXT {
+struct NF_CONTROL_CONTEXT {
+    LIST_ENTRY      Entry;
+    volatile LONG   References;
+    WDFDEVICE       Device;
+    WDFQUEUE        Queue;
     EX_RUNDOWN_REF  Rundown;
     PNF_CABLE       Cable;
     FAST_MUTEX      SnapshotLock; // passive callers only; never taken on the audio path
     ULONGLONG       SnapshotAt;
     NF_VMIC_DIAGNOSTICS Snapshot;
-} NF_CONTROL_CONTEXT, *PNF_CONTROL_CONTEXT;
+};
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NF_CONTROL_CONTEXT, NfVmicGetControlContext);
+static WDFWAITLOCK g_LifetimeLock; // only AddDevice and PnP cleanup; never acquired by a control device callback
+static WDFWAITLOCK g_DirectoryLock;
+static LIST_ENTRY g_Bindings;
+static ULONG g_PnpDevices;
+static ULONGLONG g_ControlEpoch;
+static WDFDEVICE g_ControlDevice;
+static WDFQUEUE g_DispatchQueue;
+static WCHAR g_ControlName[64];
 
+static EVT_WDF_DEVICE_FILE_CREATE           NfVmic_EvtFileCreate;
+static EVT_WDF_OBJECT_CONTEXT_DESTROY       NfVmic_EvtFileDestroy;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL   NfVmic_RouteRequest;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL   NfVmic_EvtIoDeviceControl;
 static EVT_WDF_REQUEST_CANCEL               NfVmic_EvtRequestCancel;
 static EVT_WDF_FILE_CLEANUP                 NfVmic_EvtFileCleanup;
@@ -153,7 +155,7 @@ static VOID NfVmic_InCallerContext(WDFDEVICE Device, WDFREQUEST Request)
 }
 
 //
-// The control device a file object belongs to, its context: WdfFileObjectGetDevice, up to DISPATCH_LEVEL (wdffileobject.h).
+// A file is bound to exactly one incarnation, including in callbacks that run during removal.
 //
 static
 PNF_CONTROL_CONTEXT
@@ -161,9 +163,80 @@ NfVmic_ControlOfFile(
     _In_opt_ WDFFILEOBJECT File
 )
 {
-    WDFDEVICE device = (File != NULL) ? WdfFileObjectGetDevice(File) : NULL;
+    return File != NULL ? NfVmicGetFileContext(File)->Binding : NULL;
+}
 
-    return (device != NULL) ? NfVmicGetControlContext(device) : NULL;
+static void NfVmic_ReleaseBinding(PNF_CONTROL_CONTEXT Binding)
+{
+    if (InterlockedDecrement(&Binding->References) == 0)
+    {
+        ExFreePoolWithTag(Binding, DeviceDriverTag);
+    }
+}
+
+_Use_decl_annotations_
+static VOID NfVmic_EvtFileDestroy(WDFOBJECT File)
+{
+    PNF_CONTROL_CONTEXT binding = NfVmic_ControlOfFile((WDFFILEOBJECT)File);
+    if (binding != NULL)
+    {
+        NfVmic_ReleaseBinding(binding);
+    }
+}
+
+_Use_decl_annotations_
+static VOID NfVmic_EvtFileCreate(WDFDEVICE Device, WDFREQUEST Request, WDFFILEOBJECT File)
+{
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
+    PCUNICODE_STRING path = WdfFileObjectGetFileName(File);
+    if (path != NULL && path->Length == (NF_CABLE_ID_CHARS + 1) * sizeof(WCHAR) && path->Buffer[0] == L'\\')
+    {
+        UNICODE_STRING id = *path;
+        id.Buffer++;
+        id.Length -= sizeof(WCHAR);
+        id.MaximumLength = id.Length;
+        WdfWaitLockAcquire(g_DirectoryLock, NULL);
+        for (PLIST_ENTRY entry = g_Bindings.Flink; entry != &g_Bindings; entry = entry->Flink)
+        {
+            PNF_CONTROL_CONTEXT binding = CONTAINING_RECORD(entry, NF_CONTROL_CONTEXT, Entry);
+            UNICODE_STRING cableId;
+            RtlInitUnicodeString(&cableId, binding->Cable->IdText);
+            if (binding->Device == Device && RtlEqualUnicodeString(&id, &cableId, TRUE))
+            {
+                InterlockedIncrement(&binding->References);
+                NfVmicGetFileContext(File)->Binding = binding;
+                status = STATUS_SUCCESS;
+                break;
+            }
+        }
+        WdfWaitLockRelease(g_DirectoryLock);
+    }
+    WdfRequestComplete(Request, status);
+}
+
+// The caller-context callback validated the TAP event before enqueuing to this default queue. Forward to the file's
+// binding under its rundown guard. The per-cable purge rejects forwards once started and waits out any that won the race.
+_Use_decl_annotations_
+static VOID NfVmic_RouteRequest(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBytes, size_t InputBytes, ULONG Code)
+{
+    UNREFERENCED_PARAMETER(Queue);
+    UNREFERENCED_PARAMETER(OutputBytes);
+    UNREFERENCED_PARAMETER(InputBytes);
+    UNREFERENCED_PARAMETER(Code);
+    NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
+    PNF_CONTROL_CONTEXT binding = NfVmic_ControlOfFile(WdfRequestGetFileObject(Request));
+    if (binding != NULL && ExAcquireRundownProtection(&binding->Rundown))
+    {
+        status = WdfRequestForwardToIoQueue(Request, binding->Queue);
+        ExReleaseRundownProtection(&binding->Rundown);
+        // This parallel, non-power-managed queue stops accepting requests only on removal. A forward racing purge sees
+        // STATUS_WDF_BUSY, while a forward after rundown sees STATUS_INVALID_DEVICE_STATE. Both mean this file is retired.
+        if (status == STATUS_WDF_BUSY) status = STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!NT_SUCCESS(status))
+    {
+        WdfRequestComplete(Request, status);
+    }
 }
 
 // Called under the loopback lock. Completion afterwards can release the MDL and its request-owned event reference.
@@ -299,7 +372,7 @@ NfVmic_UnpublishLocked(
 
 //
 // The framework calls this when the pending ATTACH is cancelled: CancelIoEx, the issuing thread or process exiting, or the
-// queue's purge when the control device goes (NfVmic_CableCleanup, with Removing set). It takes the lock before it completes the
+// binding queue's purge when the cable goes (NfVmic_CableCleanup, with Removing set). It takes the lock before it completes the
 // request, so a detach elsewhere that still finds the request published (and calls WdfRequestUnmarkCancelable under the same
 // lock) can't race the completion. A removal completes with STATUS_DEVICE_REMOVED rather than STATUS_CANCELLED, so the app can
 // tell it from its own cancel: it must then close its handles, since an open one keeps the driver loaded.
@@ -900,9 +973,7 @@ static VOID NfVmic_Diagnostics(_In_ PNF_CONTROL_CONTEXT Control, _In_ WDFREQUEST
     WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, bytes);
 }
 
-// Every IOCTL reaches its cable through the queue's control device. Refused rundown protection (the cable is gone; the purged
-// queue refuses requests before this, so the order should keep any from meeting it), it completes the request with
-// STATUS_INVALID_DEVICE_STATE, as the purged queue's are.
+// The destination queue is specific to the cable binding selected at file creation.
 //
 _Use_decl_annotations_
 static
@@ -915,7 +986,8 @@ NfVmic_EvtIoDeviceControl(
     ULONG       IoControlCode
 )
 {
-    PNF_CONTROL_CONTEXT control = NfVmicGetControlContext(WdfIoQueueGetDevice(Queue));
+    UNREFERENCED_PARAMETER(Queue);
+    PNF_CONTROL_CONTEXT control = NfVmic_ControlOfFile(WdfRequestGetFileObject(Request));
 
     if (control == NULL || !ExAcquireRundownProtection(&control->Rundown))
     {
@@ -949,216 +1021,188 @@ NfVmic_EvtIoDeviceControl(
     ExReleaseRundownProtection(&control->Rundown);
 }
 
-//
-// Creates the cable's control device, PASSIVE_LEVEL, from its AddDevice. The steps are Learn's, "Creating a Control Device
-// Object", with the rundown guard set up before the device can be opened (WdfControlFinishInitializing, last).
-//
-static
-NTSTATUS
-NfVmic_CreateControlDevice(
-    _In_    WDFDRIVER   Driver,
-    _Inout_ PNF_CABLE   Cable
-)
+// Two locks keep the last-PnP decision atomic without making an open wait for a queue purge or a control-device delete.
+_Use_decl_annotations_
+NTSTATUS NfVmic_InitializeControl(WDFDRIVER Driver)
 {
-    NTSTATUS                status;
-    PWDFDEVICE_INIT         init;
-    WDFDEVICE               device = NULL;
-    WDFQUEUE                queue = NULL;
-    PNF_CONTROL_CONTEXT     control = NULL;
-    WDF_FILEOBJECT_CONFIG   fileConfig;
-    WDF_OBJECT_ATTRIBUTES   fileAttributes;
-    WDF_OBJECT_ATTRIBUTES   deviceAttributes;
-    WDF_OBJECT_ATTRIBUTES   queueAttributes;
-    WDF_IO_QUEUE_CONFIG     queueConfig;
-    UNICODE_STRING          deviceName;
-    UNICODE_STRING          linkName;
+    InitializeListHead(&g_Bindings);
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Driver;
+    NTSTATUS status = WdfWaitLockCreate(&attributes, &g_LifetimeLock);
+    return NT_SUCCESS(status) ? WdfWaitLockCreate(&attributes, &g_DirectoryLock) : status;
+}
 
-    // No ring can be published without the cable's copy (Cable.h): no control device either.
-    if (Cable->Ring.History == NULL || Cable->DeviceName[0] == L'\0' || Cable->LinkName[0] == L'\0')
+// Count even an FDO whose cable feed cannot be started. Serializing the framework create itself closes the interval in
+// which the previous last FDO's cleanup could otherwise delete the control device while the new FDO already exists.
+_Use_decl_annotations_
+NTSTATUS NfVmic_CreatePnpDevice(PWDFDEVICE_INIT* Init, PWDF_OBJECT_ATTRIBUTES Attributes, WDFDEVICE* Device)
+{
+    WdfWaitLockAcquire(g_LifetimeLock, NULL);
+    NTSTATUS status = WdfDeviceCreate(Init, Attributes, Device);
+    if (NT_SUCCESS(status))
     {
-        return STATUS_INVALID_DEVICE_STATE;
+        ++g_PnpDevices;
+        GetCodecDeviceContext(*Device)->Cable.PnpCounted = TRUE;
     }
-    RtlInitUnicodeString(&deviceName, Cable->DeviceName);
-    RtlInitUnicodeString(&linkName, Cable->LinkName);
-
-    init = WdfControlDeviceInitAllocate(Driver, &g_NfVmicSddl);
-    if (init == NULL)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    // The security descriptor covers opens of the device's namespace too (\\.\AcxLlCable_<id>\anything).
-    WdfDeviceInitSetCharacteristics(init, FILE_DEVICE_SECURE_OPEN, FALSE);
-    // More than one handle: a STATS reader alongside the app that attached.
-    WdfDeviceInitSetExclusive(init, FALSE);
-
-    status = WdfDeviceInitAssignName(init, &deviceName);
-    if (!NT_SUCCESS(status))
-    {
-        goto error;
-    }
-
-    // EvtFileCleanup: a handle closed with its ATTACH still pending ends the attachment. Each file object gets an
-    // NF_VMIC_FILE_CONTEXT, zeroed, whose CleanedUp keeps an ATTACH still on its way from publishing after the cleanup.
-    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK, NfVmic_EvtFileCleanup);
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttributes, NF_VMIC_FILE_CONTEXT);
-    WdfDeviceInitSetFileObjectConfig(init, &fileConfig, &fileAttributes);
-    WdfDeviceInitSetIoInCallerContextCallback(init, NfVmic_InCallerContext);
-
-    //
-    // On success WdfDeviceCreate takes the init (and sets it to NULL). A name another device holds fails here with
-    // STATUS_OBJECT_NAME_COLLISION: another device node carries this identity (a setup error), or (not expected) a deleted
-    // control device's name wasn't freed (IoDeleteDevice takes a named device object out of the namespace at once: spike
-    // check 4's disable and enable with a handle held got the name for the new control device).
-    //
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes, NF_CONTROL_CONTEXT);
-    status = WdfDeviceCreate(&init, &deviceAttributes, &device);
-    if (!NT_SUCCESS(status))
-    {
-        goto error;
-    }
-
-    // The guard, before anything can open the device: I/O is refused until WdfControlFinishInitializing, below.
-    control = NfVmicGetControlContext(device);
-    ExInitializeRundownProtection(&control->Rundown);
-    ExInitializeFastMutex(&control->SnapshotLock);
-    control->Cable = Cable;
-
-    // The symbolic link by hand (the header says why). Only this binding deletes it, and only if it made it.
-    status = IoCreateSymbolicLink(&linkName, &deviceName);
-    if (!NT_SUCCESS(status))
-    {
-        goto error;
-    }
-    Cable->LinkCreated = TRUE;
-
-    //
-    // Parallel dispatch: the ATTACH stays pending for as long as the ring is attached, and a sequential queue would hold every
-    // later request (STATS included) behind it. Not power-managed: a control device's queues can't be (Learn, the same page).
-    // Passive execution level (KMDF 1.9 and later: the framework calls the queue's callbacks only at PASSIVE_LEVEL; Learn,
-    // WDF_EXECUTION_LEVEL), which D2's snapshot mutex needs (the per-cable design, section 3). User-mode IOCTLs arrive at
-    // PASSIVE_LEVEL already. The cancel routine and the file cleanup don't depend on it: both are DISPATCH-safe.
-    //
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
-    queueConfig.EvtIoDeviceControl = NfVmic_EvtIoDeviceControl;
-    queueConfig.PowerManaged = WdfFalse;
-    WDF_OBJECT_ATTRIBUTES_INIT(&queueAttributes);
-    queueAttributes.ExecutionLevel = WdfExecutionLevelPassive;
-    status = WdfIoQueueCreate(device, &queueConfig, &queueAttributes, &queue);
-    if (!NT_SUCCESS(status))
-    {
-        goto error;
-    }
-
-    // Set before the device opens to I/O, so the cleanup always finds what it must delete.
-    Cable->ControlDevice = device;
-    Cable->ControlQueue = queue;
-
-    // I/O is refused until this.
-    WdfControlFinishInitializing(device);
-    return STATUS_SUCCESS;
-
-error:
-    if (init != NULL)
-    {
-        WdfDeviceInitFree(init);
-    }
-    if (Cable->LinkCreated)
-    {
-        (void)IoDeleteSymbolicLink(&linkName);
-        Cable->LinkCreated = FALSE;
-    }
-    if (device != NULL)
-    {
-        // Never opened (I/O is refused before WdfControlFinishInitializing), so nothing holds the guard; waited for anyway.
-        if (control != NULL)
-        {
-            ExWaitForRundownProtectionRelease(&control->Rundown);
-            control->Cable = NULL;
-        }
-        WdfObjectDelete(device);
-    }
+    WdfWaitLockRelease(g_LifetimeLock);
     return status;
 }
 
-_Use_decl_annotations_
-NTSTATUS
-NfVmic_CableAdd(
-    WDFDRIVER   Driver,
-    PNF_CABLE   Cable
-)
+// LifetimeLock held. Keep even a partially initialized CDO until the last PnP cleanup. If creating the default queue
+// failed, another cable can retry on the same, still-unpublished CDO. There is no public link to a partially built queue.
+static NTSTATUS NfVmic_EnsureControlDevice(WDFDRIVER Driver)
 {
-    NTSTATUS status = NfVmic_CreateControlDevice(Driver, Cable);
-
-    //
-    // A failure costs this cable's feed only: reported, kept for the cable's diagnostics (ControlStatus), and the cable plays on
-    // as a plain cable. Nothing retries before the device is next added. A name collision means another device node carries
-    // this cable's identity (a setup error: the setup tool and its list name the duplicate).
-    //
-    Cable->ControlStatus = status;
-    if (status == STATUS_OBJECT_NAME_COLLISION)
+    if (g_ControlDevice == NULL)
     {
-        DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_WARNING_LEVEL,
-                   "AudioCodec: cable %ws has no app feed (0x%08X): another device node holds %ws (a duplicate identity)\n",
-                   Cable->Label, status, Cable->DeviceName);
+        NTSTATUS status = RtlStringCchPrintfW(g_ControlName, ARRAYSIZE(g_ControlName), L"\\Device\\AcxLlCableControl_%I64u", ++g_ControlEpoch);
+        if (!NT_SUCCESS(status)) return status;
+        PWDFDEVICE_INIT init = WdfControlDeviceInitAllocate(Driver, &g_NfVmicSddl);
+        if (init == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+        auto releaseInit = scope_exit([&init]() { if (init != NULL) WdfDeviceInitFree(init); });
+        // The namespace gets the same kernel-enforced ACL as the device. Only administrators and SYSTEM have write access.
+        WdfDeviceInitSetCharacteristics(init, FILE_DEVICE_SECURE_OPEN, FALSE);
+        WdfDeviceInitSetExclusive(init, FALSE);
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, g_ControlName);
+        status = WdfDeviceInitAssignName(init, &name);
+        if (!NT_SUCCESS(status)) return status;
+        WDF_FILEOBJECT_CONFIG fileConfig;
+        WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, NfVmic_EvtFileCreate, WDF_NO_EVENT_CALLBACK, NfVmic_EvtFileCleanup);
+        WDF_OBJECT_ATTRIBUTES fileAttributes;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttributes, NF_VMIC_FILE_CONTEXT);
+        fileAttributes.EvtDestroyCallback = NfVmic_EvtFileDestroy;
+        fileAttributes.ExecutionLevel = WdfExecutionLevelPassive;
+        fileAttributes.SynchronizationScope = WdfSynchronizationScopeNone;
+        WdfDeviceInitSetFileObjectConfig(init, &fileConfig, &fileAttributes);
+        WdfDeviceInitSetIoInCallerContextCallback(init, NfVmic_InCallerContext);
+        status = WdfDeviceCreate(&init, WDF_NO_OBJECT_ATTRIBUTES, &g_ControlDevice);
+        if (!NT_SUCCESS(status)) return status;
     }
-    else if (!NT_SUCCESS(status))
+    if (g_DispatchQueue == NULL)
+    {
+        WDF_IO_QUEUE_CONFIG config;
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&config, WdfIoQueueDispatchParallel);
+        config.PowerManaged = WdfFalse;
+        config.EvtIoDeviceControl = NfVmic_RouteRequest;
+        WDF_OBJECT_ATTRIBUTES attributes;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+        attributes.ExecutionLevel = WdfExecutionLevelPassive;
+        NTSTATUS status = WdfIoQueueCreate(g_ControlDevice, &config, &attributes, &g_DispatchQueue);
+        if (!NT_SUCCESS(status)) return status;
+        WdfControlFinishInitializing(g_ControlDevice);
+    }
+    return STATUS_SUCCESS;
+}
+
+// LifetimeLock held. Openers cannot see the directory entry until both names and the cable's queue exist.
+static NTSTATUS NfVmic_PublishCable(WDFDRIVER Driver, PNF_CABLE Cable)
+{
+    NTSTATUS status = NfVmic_EnsureControlDevice(Driver);
+    if (!NT_SUCCESS(status)) return status;
+    PNF_CONTROL_CONTEXT binding = (PNF_CONTROL_CONTEXT)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(NF_CONTROL_CONTEXT), DeviceDriverTag);
+    if (binding == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    binding->References = 1; // the binding's own reference, from AddDevice to PnP cleanup
+    binding->Device = g_ControlDevice;
+    binding->Cable = Cable;
+    ExInitializeRundownProtection(&binding->Rundown);
+    ExInitializeFastMutex(&binding->SnapshotLock);
+    auto releaseBinding = scope_exit([binding]() { NfVmic_ReleaseBinding(binding); });
+
+    WDF_IO_QUEUE_CONFIG config;
+    WDF_IO_QUEUE_CONFIG_INIT(&config, WdfIoQueueDispatchParallel);
+    config.PowerManaged = WdfFalse;
+    config.EvtIoDeviceControl = NfVmic_EvtIoDeviceControl;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfIoQueueCreate(g_ControlDevice, &config, &attributes, &binding->Queue);
+    if (!NT_SUCCESS(status)) return status;
+    auto releaseQueue = scope_exit([binding]() { WdfObjectDelete(binding->Queue); });
+
+    WCHAR targetText[ARRAYSIZE(g_ControlName) + NF_CABLE_ID_CHARS + 1];
+    status = RtlStringCchPrintfW(targetText, ARRAYSIZE(targetText), L"%ws\\%ws", g_ControlName, Cable->IdText);
+    if (!NT_SUCCESS(status)) return status;
+    UNICODE_STRING target, ntName, dosName;
+    RtlInitUnicodeString(&target, targetText);
+    RtlInitUnicodeString(&ntName, Cable->DeviceName);
+    RtlInitUnicodeString(&dosName, Cable->LinkName);
+    WdfWaitLockAcquire(g_DirectoryLock, NULL);
+    auto releaseDirectory = scope_exit([]() { WdfWaitLockRelease(g_DirectoryLock); });
+    status = IoCreateSymbolicLink(&ntName, &target);
+    if (!NT_SUCCESS(status)) return status;
+    status = IoCreateSymbolicLink(&dosName, &ntName);
+    if (!NT_SUCCESS(status))
+    {
+        (void)IoDeleteSymbolicLink(&ntName);
+        return status;
+    }
+    Cable->Control = binding;
+    InsertTailList(&g_Bindings, &binding->Entry);
+    releaseQueue.release();
+    releaseBinding.release();
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS NfVmic_CableAdd(WDFDRIVER Driver, PNF_CABLE Cable)
+{
+    WdfWaitLockAcquire(g_LifetimeLock, NULL);
+    NTSTATUS status = NfVmic_PublishCable(Driver, Cable);
+    WdfWaitLockRelease(g_LifetimeLock);
+    Cable->ControlStatus = status;
+    if (!NT_SUCCESS(status))
     {
         DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_WARNING_LEVEL, "AudioCodec: cable %ws has no app feed (0x%08X)\n", Cable->Label, status);
     }
-
     return status;
 }
 
 _Use_decl_annotations_
-VOID
-NfVmic_CableCleanup(
-    PNF_CABLE Cable
-)
+VOID NfVmic_CableCleanup(PNF_CABLE Cable)
 {
-    KIRQL               oldIrql;
-    UNICODE_STRING      linkName;
-    PNF_CONTROL_CONTEXT control;
-
-    // 1. No new attachment, ever, for this binding: an ATTACH between this and the purge is refused with STATUS_DEVICE_REMOVED,
-    //    so none can be published behind the purge.
+    PNF_CONTROL_CONTEXT binding = Cable->Control;
+    if (binding == NULL) return;
+    KIRQL oldIrql;
     KeAcquireSpinLock(&Cable->Ring.Lock, &oldIrql);
     Cable->Ring.Removing = TRUE;
     KeReleaseSpinLock(&Cable->Ring.Lock, oldIrql);
 
-    // 2. The link, if this binding made it: no new handle finds the device from here, and the name is free for the next binding
-    //    even while a handle to this one stays open.
-    if (Cable->LinkCreated)
+    WdfWaitLockAcquire(g_DirectoryLock, NULL);
+    RemoveEntryList(&binding->Entry);
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, Cable->LinkName);
+    (void)IoDeleteSymbolicLink(&name);
+    RtlInitUnicodeString(&name, Cable->DeviceName);
+    (void)IoDeleteSymbolicLink(&name);
+    WdfWaitLockRelease(g_DirectoryLock);
+
+    // The purge cancels pending ATTACH/TAP and waits for their completions. Its stopped queue rejects forwards on old
+    // files. The rundown then joins forwards, cancel routines and file cleanup before the queue or cable memory goes.
+    WdfIoQueuePurgeSynchronously(binding->Queue);
+    ExWaitForRundownProtectionRelease(&binding->Rundown);
+    WdfObjectDelete(binding->Queue);
+    binding->Cable = NULL;
+    Cable->Control = NULL;
+    NfVmic_ReleaseBinding(binding);
+}
+
+_Use_decl_annotations_
+VOID NfVmic_PnpCleanup(PNF_CABLE Cable)
+{
+    // WdfDeviceCreate can dispose a partially configured FDO before returning an error while its caller still holds
+    // LifetimeLock. A zero-initialized FDO has neither acquired a count nor published any control state.
+    if (!Cable->PnpCounted) return;
+    WdfWaitLockAcquire(g_LifetimeLock, NULL);
+    Cable->PnpCounted = FALSE;
+    NT_ASSERT(g_PnpDevices != 0);
+    if (--g_PnpDevices == 0 && g_ControlDevice != NULL)
     {
-        RtlInitUnicodeString(&linkName, Cable->LinkName);
-        (void)IoDeleteSymbolicLink(&linkName);
-        Cable->LinkCreated = FALSE;
+        // All cable queues and aliases are already retired. Old files may hold this epoch's device open while a new
+        // first PnP device creates the next epoch. Neither its name nor an existing file binding is reused.
+        WdfObjectDelete(g_ControlDevice);
+        g_ControlDevice = NULL;
+        g_DispatchQueue = NULL;
     }
-
-    if (Cable->ControlDevice == NULL)
-    {
-        return;
-    }
-
-    //
-    // 3. Cancels the pending ATTACH, if any: the purge calls the cancel routine of every request the driver owns and marked
-    //    cancelable (WDF source, FxIoQueue::QueuePurge), and NfVmic_EvtRequestCancel unpublishes the ring, counts a removal and
-    //    completes the request with STATUS_DEVICE_REMOVED. Returns once every request the queue delivered, STATS included, has
-    //    completed; the queue stays purged, so later ones on a handle still open fail with STATUS_INVALID_DEVICE_STATE (Learn,
-    //    WdfIoQueuePurgeSynchronously; FxIoQueue::QueueRequest).
-    //
-    WdfIoQueuePurgeSynchronously(Cable->ControlQueue);
-
-    // 4. Every callback still holding the guard has finished (<= APC_LEVEL, wdm.h); none is granted it again, so a file cleanup
-    //    on the lingering deleted control device touches nothing.
-    control = NfVmicGetControlContext(Cable->ControlDevice);
-    ExWaitForRundownProtectionRelease(&control->Rundown);
-    control->Cable = NULL;
-
-    // 5. IoDeleteDevice at once, the rest once the last handle closes (the header). The caller frees the cable's buffers after.
-    WdfObjectDelete(Cable->ControlDevice);
-    Cable->ControlDevice = NULL;
-    Cable->ControlQueue = NULL;
-
-    DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_INFO_LEVEL, "AudioCodec: cable %ws's control device deleted\n", Cable->Label);
+    WdfWaitLockRelease(g_LifetimeLock);
 }

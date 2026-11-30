@@ -35,12 +35,13 @@ use crate::audio::{AudioShared, RENDER_BUFFER_HNS};
 use crate::control::{Inner, claim_test, lock};
 use crate::devices::resolve;
 use crate::disturbed::{self, SweepAt, TapFacts};
-use crate::errors::{StreamRole, describe_com_failure, describe_hr, describe_start_failure};
+use crate::errors::{StreamRole, describe_com_failure, describe_hr, describe_refusal, describe_start_failure};
+use crate::exclusive::EventRender;
 use crate::handover::{self, End, Port};
 use crate::pipeline::{RenderSink, TapItem, play_time_hns};
 use crate::play_record::{CANCELLED, Player, Recorder, Recording};
 use crate::sched::{Com, Mmcss, MmcssPriority};
-use crate::stream::{CaptureStream, RenderStream, hr_of};
+use crate::stream::{CaptureStream, ExclusivePeriods, ExclusiveRenderDevice, Output, RenderStream, hr_of};
 use crate::timing::{HNS_PER_S, interpolate_stamps};
 
 /// Sweep parameters (engine.md): 100 Hz-16 kHz, 1 s, 10 ms fades, -12 dBFS; 0.5 s gaps.
@@ -298,16 +299,25 @@ struct Take {
 }
 
 /// The probe's render stream and the capture stream.
-fn open_streams(probe_id: &str, capture_id: &str, capture_period_frames: u32) -> Result<(RenderStream, CaptureStream), TestError> {
+fn open_streams(
+    probe_id: &str, capture_id: &str, exclusive_probe_frames: Option<u32>, capture_period_frames: u32,
+) -> Result<(Output, CaptureStream), TestError> {
     let en = DeviceEnumerator::new().map_err(|e| failed(describe_hr(StreamRole::Probe, hr_of(&e))))?;
     let probe_dev = resolve(&en, Some(probe_id), Direction::Render, StreamRole::Probe).map_err(|f| failed(describe_start_failure(&f)))?;
     let cap_dev =
         resolve(&en, Some(capture_id), Direction::Capture, StreamRole::Capture).map_err(|f| failed(describe_start_failure(&f)))?;
-    let probe = RenderStream::open(&probe_dev, RENDER_BUFFER_HNS).map_err(|e| failed(describe_hr(StreamRole::Probe, hr_of(&e))))?;
-    let cap = match capture_period_frames {
-        0 => CaptureStream::open_events(&cap_dev).map_err(|e| failed(describe_hr(StreamRole::Capture, hr_of(&e))))?,
-        frames => CaptureStream::open_events_at(&cap_dev, frames).map_err(failed)?,
+    let probe = match exclusive_probe_frames {
+        Some(frames) => {
+            let dev = ExclusiveRenderDevice::open(&probe_dev, ExclusivePeriods::Exact(frames as usize))
+                .map_err(|e| failed(format!("Couldn't open the probe exclusively at {frames} frames: {}.", describe_refusal(e))))?;
+            Output::Exclusive(EventRender::new(dev, PROBE_FILL.max(2 * frames as usize)))
+        }
+        None => Output::Shared(
+            RenderStream::open_shared_probe(&probe_dev, RENDER_BUFFER_HNS)
+                .map_err(|e| failed(describe_hr(StreamRole::Probe, hr_of(&e))))?,
+        ),
     };
+    let cap = CaptureStream::open_events_at(&cap_dev, capture_period_frames).map_err(failed)?;
     Ok((probe, cap))
 }
 
@@ -316,7 +326,7 @@ fn open_streams(probe_id: &str, capture_id: &str, capture_period_frames: u32) ->
 /// it checks for cancellation, drains whatever else is recording and publishes progress, and its error ends the take. Both
 /// streams are stopped however it ends.
 fn play_train(
-    probe: &mut RenderStream, cap: &mut CaptureStream, train: &Train, mut each_wake: impl FnMut(f64) -> Result<(), TestError>,
+    probe: &mut Output, cap: &mut CaptureStream, train: &Train, mut each_wake: impl FnMut(f64) -> Result<(), TestError>,
 ) -> Result<Take, TestError> {
     let fs = SAMPLE_RATE as f64;
     let mut player = Player::new(&train.signal, PROBE_PRE);
@@ -325,7 +335,9 @@ fn play_train(
     let probe_err = |hr| failed(describe_hr(StreamRole::Probe, hr));
     let cap_err = |hr| failed(describe_hr(StreamRole::Capture, hr));
     let mut take = || -> Result<(), TestError> {
-        player.top_up(probe, PROBE_PRE).map_err(probe_err)?;
+        // Two exclusive packets cover the preroll and first event, also when a requested period exceeds the usual prefill.
+        let min_fill = if probe.is_exclusive() { 2 * probe.period_frames() } else { 0 };
+        player.top_up(probe, PROBE_PRE.max(min_fill)).map_err(probe_err)?;
         cap.start().map_err(cap_err)?;
         probe.start().map_err(probe_err)?;
         let deadline = Instant::now() + Duration::from_secs_f64(train.total as f64 / fs + 10.0);
@@ -335,10 +347,11 @@ fn play_train(
             if Instant::now() > deadline {
                 return Err(failed("The probe device stopped playing; check that it's connected and not in use."));
             }
-            cap.wait(10);
+            let wake = crate::audio::wait(cap, probe, 10);
+            probe.service(wake.out).map_err(probe_err)?;
 
             // Keep the probe topped up: the train, then silence.
-            player.top_up(probe, PROBE_FILL).map_err(probe_err)?;
+            player.top_up(probe, PROBE_FILL.max(min_fill)).map_err(probe_err)?;
             // Each sweep start's play-out time, re-estimated until it has played.
             let clock = probe.clock().map_err(probe_err)?;
             if let Some(c) = clock {
@@ -355,6 +368,10 @@ fn play_train(
             rec.read(cap).map_err(cap_err)?;
             fraction = played / train.total as f64;
             if played >= train.total as f64 {
+                let silence = probe.take_silence();
+                if silence > 0 {
+                    return Err(failed(format!("Exclusive probe missed {silence} playback frames. Repeat on an idle device.")));
+                }
                 return Ok(());
             }
         }
@@ -373,7 +390,7 @@ fn measure(
     let mmcss = Mmcss::enter(MmcssPriority::Normal);
     shared.running(0.0, "Preparing");
     let train = Train::new(req.repetitions as usize);
-    let (mut probe, mut cap) = open_streams(&req.probe_device, &req.capture_device, capture_period_frames)?;
+    let (mut probe, mut cap) = open_streams(&req.probe_device, &req.capture_device, None, capture_period_frames)?;
 
     // The tap ring covers the whole test: train + tail + 1 s. Touch every page now so the audio
     // thread never takes a page fault on it.
@@ -464,7 +481,7 @@ fn measure(
     report.conditions = conditions(
         st.mic.as_ref(),
         output.as_ref(),
-        &probe.info.stream_info(),
+        &probe.info().stream_info(),
         &cap.info.stream_info(),
         req.mode,
         !req.through_model,
@@ -486,20 +503,29 @@ pub(crate) fn validate_cable_request(req: &CableLatencyRequest<'_>) -> Result<()
     check_repetitions(req.repetitions)
 }
 
-pub(crate) fn cable_latency_test(req: &CableLatencyRequest<'_>) -> Result<CableLatencyReport, EngineError> {
+pub(crate) fn cable_latency_test(
+    req: &CableLatencyRequest<'_>, exclusive_probe_frames: Option<u32>, capture_period_frames: u32,
+) -> Result<CableLatencyReport, EngineError> {
     validate_cable_request(req).map_err(EngineError)?;
-    measure_cable(req).map_err(|e| match e {
+    if exclusive_probe_frames.is_some_and(|frames| !(16..=4800).contains(&frames))
+        || (capture_period_frames != 0 && !(16..=4800).contains(&capture_period_frames))
+    {
+        return Err(EngineError("Choose a period between 16 and 4800 frames.".into()));
+    }
+    measure_cable(req, exclusive_probe_frames, capture_period_frames).map_err(|e| match e {
         TestError::Cancelled => EngineError(CANCELLED.into()),
         TestError::Failed(msg) => EngineError(msg),
     })
 }
 
-fn measure_cable(req: &CableLatencyRequest<'_>) -> Result<CableLatencyReport, TestError> {
+fn measure_cable(
+    req: &CableLatencyRequest<'_>, exclusive_probe_frames: Option<u32>, capture_period_frames: u32,
+) -> Result<CableLatencyReport, TestError> {
     let _com = Com::mta().map_err(|c| failed(describe_com_failure(c)))?;
     // Real-time priority only while streaming, as in the engine test (RT-2).
     let mmcss = Mmcss::enter(MmcssPriority::Normal);
     let train = Train::new(req.repetitions as usize);
-    let (mut probe, mut cap) = open_streams(&req.probe_device, &req.capture_device, 0)?;
+    let (mut probe, mut cap) = open_streams(&req.probe_device, &req.capture_device, exclusive_probe_frames, capture_period_frames)?;
     let cancelled = || req.cancel.is_some_and(|c| c.load(Relaxed));
     let take = play_train(&mut probe, &mut cap, &train, |_| if cancelled() { Err(TestError::Cancelled) } else { Ok(()) })?;
     drop(mmcss);
@@ -514,7 +540,7 @@ fn measure_cable(req: &CableLatencyRequest<'_>) -> Result<CableLatencyReport, Te
             peak_text(&take.out.samples)
         ));
     }
-    report.conditions = cable_conditions(&probe.info.stream_info(), &cap.info.stream_info());
+    report.conditions = cable_conditions(&probe.info().stream_info(), &cap.info.stream_info());
     Ok(report)
 }
 
@@ -809,7 +835,12 @@ pub(crate) fn conditions(
 
 /// The cable-only test's record: both streams.
 pub(crate) fn cable_conditions(probe: &StreamInfo, capture: &StreamInfo) -> String {
-    format!("cable only; {}; {}", describe_stream("probe", probe), describe_stream("capture", capture))
+    let playback = if probe.exclusive.is_some() { "exclusive" } else { "shared" };
+    format!(
+        "cable only ({playback} playback, shared capture); {}; {}",
+        describe_stream("probe", probe),
+        describe_stream("capture", capture)
+    )
 }
 
 fn describe_stream(label: &str, s: &StreamInfo) -> String {
@@ -1056,8 +1087,11 @@ mod tests {
         assert!(validate_cable_request(&CableLatencyRequest { capture_device: String::new(), ..ok.clone() }).is_err());
         assert!(validate_cable_request(&CableLatencyRequest { repetitions: 101, ..ok.clone() }).is_err());
         // Checked before any device is touched
-        let err = cable_latency_test(&CableLatencyRequest { repetitions: 0, ..ok.clone() }).unwrap_err();
+        let err = cable_latency_test(&CableLatencyRequest { repetitions: 0, ..ok.clone() }, None, 0).unwrap_err();
         assert_eq!(err.0, "Choose between 1 and 100 repetitions.");
+        for (probe, capture) in [(Some(0), 0), (Some(4801), 0), (None, 1)] {
+            assert_eq!(cable_latency_test(&ok, probe, capture).unwrap_err().0, "Choose a period between 16 and 4800 frames.");
+        }
 
         let s = |name: &str| StreamInfo {
             device_name: name.into(),
@@ -1072,7 +1106,13 @@ mod tests {
         };
         assert_eq!(
             cable_conditions(&s("CABLE-A Input"), &s("CABLE-A Output")),
-            "cable only; probe: CABLE-A Input (48000 Hz, 2 ch, 10.00 ms period); capture: CABLE-A Output (48000 Hz, 2 ch, 10.00 ms period)"
+            "cable only (shared playback, shared capture); probe: CABLE-A Input (48000 Hz, 2 ch, 10.00 ms period); \
+             capture: CABLE-A Output (48000 Hz, 2 ch, 10.00 ms period)"
+        );
+        let exclusive = StreamInfo { exclusive: Some("16-bit"), period_ms: 2.0, ..s("in") };
+        assert!(
+            cable_conditions(&exclusive, &s("out"))
+                .contains("exclusive playback, shared capture); probe: in (48000 Hz, 2 ch, 2.00 ms period, exclusive 16-bit)")
         );
     }
 

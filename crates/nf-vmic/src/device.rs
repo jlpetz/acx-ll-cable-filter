@@ -105,7 +105,7 @@ impl Device {
     }
 
     /// The driver's statistics (NF_VMIC_IOCTL_STATS), checked for the protocol's magic, version and size. `ERROR_BAD_COMMAND`:
-    /// this handle's control device was deleted ([`crate::protocol::QUEUE_PURGED`]): drop this Device and open a new one.
+    /// this handle's cable binding was retired ([`crate::protocol::QUEUE_PURGED`]). Drop this Device and reopen the cable.
     pub fn stats(&self) -> io::Result<Stats> {
         let (stats, returned): (Stats, _) = self.read_reply(IOCTL_STATS)?;
         if returned != size_of::<Stats>() || stats.magic != MAGIC || stats.version != VERSION || stats.stats_bytes as usize != returned {
@@ -115,9 +115,12 @@ impl Device {
     }
 
     pub fn diagnostics(id: crate::identity::CableId) -> io::Result<crate::protocol::Diagnostics> {
-        use crate::protocol::{DiagnosticReply, IOCTL_DIAGNOSTICS, control_path};
-        let device = Self::open_with_access(&control_path(&id), GENERIC_READ.0)?;
-        let (reply, returned): (DiagnosticReply, _) = device.read_reply(IOCTL_DIAGNOSTICS)?;
+        Self::open_with_access(&crate::protocol::control_path(&id), GENERIC_READ.0)?.read_diagnostics()
+    }
+
+    fn read_diagnostics(&self) -> io::Result<crate::protocol::Diagnostics> {
+        use crate::protocol::{DiagnosticReply, IOCTL_DIAGNOSTICS};
+        let (reply, returned): (DiagnosticReply, _) = self.read_reply(IOCTL_DIAGNOSTICS)?;
         reply.decode(returned).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incompatible cable diagnostics layout"))
     }
 
@@ -354,6 +357,9 @@ impl Drop for Attachment {
         // The ring, if still here, drops after this: the request has completed, so freeing it is safe.
     }
 }
+
+#[cfg(test)]
+mod lifetime_test;
 
 #[cfg(test)]
 mod tests {

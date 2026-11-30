@@ -17,11 +17,11 @@ Module Name:
 
 Abstract:
 
-    One control device per cable (TODO 19, the per-cable design, doc/todo/19-per-cable-design.md): \Device\AcxLlCable_<id>
-    (symbolic link \DosDevices\AcxLlCable_<id>), opened from user mode as \\.\AcxLlCable_<id> with FILE_FLAG_OVERLAPPED, where
+    One control path per cable on a shared KMDF control device: \Device\AcxLlCable_<id> and its DOS link \DosDevices\AcxLlCable_<id>,
+    opened from user mode as \\.\AcxLlCable_<id> with FILE_FLAG_OVERLAPPED, where
     <id> is the cable's identity: a GUID's 36 lower-case characters, no braces (the setup tool puts it in the cable's device
     instance ID, ROOT\MEDIA\ACXLLCABLE_<label>_<id>_<n>, which the driver reads at AddDevice). \\.\NoiseFilterVmic is gone.
-    Each takes two IOCTLs, for its own cable only (its ring, its statistics):
+    Each handle addresses only the cable binding that was active when it was opened.
 
     NF_VMIC_IOCTL_ATTACH (METHOD_OUT_DIRECT, read and write access). Input: an NF_VMIC_ATTACH_IN. Output: the app's ring,
         exactly NF_VMIC_RING_BYTES(capacity) long and starting on a page boundary (VirtualAlloc's memory does): an
@@ -34,8 +34,8 @@ Abstract:
         GetOverlappedResult. A failure DeviceIoControl returns at once comes from before the driver saw the request: the I/O
         manager's access check (ERROR_ACCESS_DENIED, 5: a handle opened without read and write access), its capture of the
         input or its probe and lock of the output buffer for writing (ERROR_NOACCESS, 998, for a buffer it can't read or write;
-        other codes, ERROR_NO_SYSTEM_RESOURCES 1450 among them, if it can't allocate or lock), or a purged queue (ERROR_BAD_COMMAND,
-        below). 998 and 1450 are in the list below too: which call returned them tells them apart. The driver checks the input's
+        other codes, ERROR_NO_SYSTEM_RESOURCES 1450 among them, if it can't allocate or lock). A removed binding can fail either
+        immediately or at overlapped completion. 998 and 1450 are in the list below too. The driver checks the input's
         Magic and Version before any size, so a client of another version always gets STATUS_REVISION_MISMATCH:
           - STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION, 1): not from user mode.
           - STATUS_REVISION_MISMATCH (ERROR_REVISION_MISMATCH, 1306): unsupported input version, or a header version different from the input.
@@ -61,12 +61,10 @@ Abstract:
         app's sign that the ring is live). It ends with one of:
           - STATUS_CANCELLED (995): CancelIoEx, the thread that issued it or its process exiting, or the handle closed.
           - STATUS_DEVICE_REMOVED (1617): the cable's device is going away (removed, disabled or updated). Close every handle
-            to the control device then: the framework destroys a deleted control device only once the last handle closes, and
-            until then it keeps the driver loaded. The driver deletes the symbolic link with the device, so the name is free at
-            once, and the cable's device that comes back gets a new control device under it. A handle opened earlier
-            stays on the deleted device, where every request fails at once (DeviceIoControl returns ERROR_BAD_COMMAND, 22:
-            STATUS_INVALID_DEVICE_STATE, the queue is purged): open a new one. With no control device the open fails with
-            ERROR_FILE_NOT_FOUND (2).
+            that binding. Its names are released and a re-added cable gets a fresh queue. A handle opened earlier stays on its
+            retired binding (STATUS_INVALID_DEVICE_STATE, ERROR_BAD_COMMAND, 22), even if the same cable is now available.
+            After the last PnP cable is removed the control device also retires and Windows can reject I/O to it directly.
+            Open a fresh handle after the cable returns. An absent cable's public path gives ERROR_FILE_NOT_FOUND (2).
         Either way the driver unpublishes the ring before it completes the request, and never touches the ring after.
 
     NF_VMIC_IOCTL_STATS (METHOD_BUFFERED, read and write access). No input. Output: an NF_VMIC_STATS.
@@ -342,7 +340,7 @@ update or a re-add starts them at zero; times in 100 ns units):
 #define NF_VMIC_VERSION                 1u
 #define NF_VMIC_LIVE_VERSION            2u              // opt-in ATTACH and ring header only; ordinary ATTACH and STATS stay v1
 
-// A cable's control device: the prefix, then the identity's 36 lower-case characters (the per-cable design, section 3).
+// A cable's public NT and DOS links: the prefix, then the identity's 36 lower-case characters.
 #define NF_VMIC_DEVICE_PREFIX           L"\\Device\\AcxLlCable_"
 #define NF_VMIC_SYMLINK_PREFIX          L"\\DosDevices\\AcxLlCable_"
 #define NF_VMIC_USER_PREFIX             L"\\\\.\\AcxLlCable_"

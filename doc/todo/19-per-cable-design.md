@@ -86,11 +86,11 @@ ID* is the device node's, fixed by the setup tool from the label, the identity a
 - **Discovery.** Each cable registers a discovery-only device interface of our own class. Its properties carry the
   identity, label, generation and control path. User mode lists the interfaces with `CM_Get_Device_Interface_ListW` and
   reads the properties; nothing ever opens the interface.
-- **One control device per cable, named from its identity**, `\\.\AcxLlCable_<id>`. `\\.\NoiseFilterVmic` goes. Labels,
+- **One public control path per cable, named from its identity**, `\\.\AcxLlCable_<id>`. `\\.\NoiseFilterVmic` goes. Labels,
   ids, paths and the old names are aliases that nf-vmic resolves through discovery.
 - **All per-cable state in the device context.** The app ring, its copy, the counters, the skip and underrun logs, the
-  timer statistics, the capture trace and the statistics snapshot. No global table; only the stream-serial counter stays
-  global.
+  timer statistics and capture trace belong to the cable. Its control binding caches the public statistics snapshot. The
+  driver shares the control device and its open-file directory across cables. Audio processing never enters that directory.
 - **Identity and label in the instance ID.** The setup tool creates each cable's device node as
   `ROOT\MEDIA\ACXLLCABLE_<label>_<id>_<n>`, so the driver reads both at AddDevice and nothing is written after the node is
   registered. The instance ID is unique for good: re-adding a cable reuses its own, a variant switch takes the next n, and
@@ -200,50 +200,25 @@ of the path does. Nothing depends on it.]
 [V: cfgmgr32.h:4657]. Until then nf-vmic re-lists when asked; the app re-lists when its MMDevice notifications show
 endpoints come or go, and when a cable picker opens.
 
-### 3. Each cable's control device
-- **Name from the identity:** `\Device\AcxLlCable_<id>`, link `\DosDevices\AcxLlCable_<id>`, opened from user mode as
-  `\\.\AcxLlCable_<id>`. `<id>` is the GUID's 36 lower-case characters, formatted at PASSIVE in AddDevice with ntstrsafe,
-  which `CaptureCircuit.cpp`'s name callback already uses.
-- **Lifetime, per instance:** made in the cable's AddDevice, deleted in its context cleanup. This is today's lifetime with
-  the device count and `s_CdoLock` gone, since no state is shared. The link is still made and deleted by hand (today's
-  reason: a deleted control device lives until its last handle closes), and deleted only if this binding created it (the
-  created flag), so a binding whose name collided never deletes another binding's link. With a handle held across a
-  disable and enable, the new control device got the name and the old handle failed with ERROR_BAD_COMMAND [V: live,
-  19-spike, check 4].
-- **A name collision** means another device node carries the same identity (a setup error). It costs that binding's feed
-  only: ControlStatus STATUS_OBJECT_NAME_COLLISION, ControlPath empty, the cable plays as a plain cable. `cables` and the
-  setup tool report the duplicate.
-- **The control device's context** is `NF_CONTROL_CONTEXT { EX_RUNDOWN_REF Rundown; PNF_CABLE Cable; }`, nonpaged
-  [V: Learn, Framework Object Context Space]. Every callback reaches the cable through it: the IOCTL callback through its
-  queue's device; the cancel routine and EvtFileCleanup through `WdfRequestGetFileObject` and `WdfFileObjectGetDevice`
-  (<= DISPATCH [V: wdffileobject.h:119]). Each takes rundown protection first (callable at DISPATCH when the block is
-  nonpaged [V: Learn, ExAcquireRundownProtection]).
-- **When protection is refused** (only after step 4 below; the order should keep any callback from meeting it, and the
-  rule is for the case it doesn't):
-  - EvtRequestCancel always completes its request, as it does today, and then touches nothing but the request. A cancel
-    routine that returned without completing would hang `WdfIoQueuePurgeSynchronously`.
-  - EvtFileCleanup and the IOCTL callback skip their work; an IOCTL completes with STATUS_INVALID_DEVICE_STATE, as the
-    purged queue's do.
-- **Deletion, in the cable's context cleanup at PASSIVE:**
-  1. Set the ring's Removing under its lock.
-  2. Delete the link, if this binding created it.
-  3. `WdfIoQueuePurgeSynchronously`: the pending ATTACH ends with STATUS_DEVICE_REMOVED, and the call returns once every
-     delivered request has completed (today's code, with its WDF-source citation).
-  4. `ExWaitForRundownProtectionRelease` (<= APC_LEVEL [V: wdm.h]). After it, a file cleanup on the lingering deleted
-     control device is refused protection and touches nothing.
-  5. `WdfObjectDelete`, then free the cable's pool buffers.
+### 3. Each cable's control path
 
-  The guard is new because the cable now lives in the PnP device's context, which goes with the binding, while a deleted
-  control device lives on until its last handle closes. The ring used to be static for exactly that reason (AppRing.h).
-  Deleting one cable's control device while other cables' devices live departs from Learn's wording; section 14, risk 3,
-  quotes it, says why we think it safe, and gives the fallback.
-- **No EvtDeviceFileCreate.** The IOCTLs' access bits decide what a handle may do (section 7), and STATS is redacted for
-  every caller (section 6), so nothing needs to know a handle's granted access. It lives in the handle table, not the
-  FILE_OBJECT, so an IOCTL callback can't see it; per-handle redaction would need EvtDeviceFileCreate to record the
-  create's `AccessState->PreviouslyGrantedAccess` in the file context. Not needed.
-- **Queue:** parallel and not power-managed, as today, with `ExecutionLevel = WdfExecutionLevelPassive`. Queues take it
-  from KMDF 1.9, and the framework then calls their callbacks only at PASSIVE_LEVEL [V: Learn, WDF_EXECUTION_LEVEL]. STATS
-  needs that for its fast mutex (section 6).
+The driver exposes one stable Win32 path per identity, `\\.\AcxLlCable_<id>`. A DOS symbolic link resolves to the cable's
+identity in the namespace of a shared KMDF control device. The discovery interface, SDK, broker and existing applications
+use the same public paths and IOCTLs. Independent audio paths and statistics remain per cable.
+
+- `EvtDeviceFileCreate` looks up an exact identity on the addressed control device. Each successful open holds a reference
+  to that particular cable binding until the framework destroys the file. A handle opened before removal cannot reach a
+  replacement cable, even when its identity and public path are reused.
+- The shared device enforces namespace security with `FILE_DEVICE_SECURE_OPEN`. IOCTL access bits enforce the distinction
+  between aggregate diagnostics and the privileged statistics, feeder and render tap. TAP validates the caller's event
+  in caller context before dispatch. Requests are forwarded through the selected binding's queue under rundown protection.
+- Removing one cable withdraws its public name and directory entry, cancels its pending requests and drains its binding
+  before releasing the audio state. Other cables keep their queues. A duplicate identity cannot take ownership of a
+  published name or remove another cable's link.
+- The driver counts all PnP cable devices, including ones with unavailable control access. It deletes the shared device
+  during the last PnP device's cleanup. A new control-device incarnation has a distinct internal name so the driver can
+  re-enable a cable while an old file is still open. The stream callbacks never take either control-management lock.
+
 - **A keeps no special name; `\\.\NoiseFilterVmic` goes.** One scheme is clearer, and nothing in the driver makes A
   special any more: any cable can be fed. A tool built for the old name fails at open with ERROR_FILE_NOT_FOUND instead of
   misreading a new layout. Pre-release, the owner welcomes the break.
@@ -317,7 +292,7 @@ endpoints come or go, and when a cable picker opens.
 - **Timer statistics and the capture trace:** `StreamStats[2]` and `CaptureTrace`, interlocked as today.
 - **The jump totals** (SecondaryJumps, SecondaryJumpFrames) move from `LOOPBACK_RING` into the ring's counters. They are the
   copy's, and are already counted under the ring's lock.
-- **Control and discovery:** the control device, its queue, ControlStatus, the created flag, and the discovery status.
+- **Control and discovery:** the per-cable binding, its queue, ControlStatus, link ownership, and the discovery status.
 - **The snapshot:** a FAST_MUTEX, its QPC, and an `NF_CABLE_STATS` (6,896 bytes), stored redacted.
 - **An info word:** ATTACHED and LIVE, interlocked, for CABLE_INFO.
 
@@ -331,9 +306,9 @@ of context.
   every cable records into and reads its own ring. `CaptureStreamOpen` and `CaptureStreamClose` take the cable. Assert that
   a stream's `m_Cable` and `m_Loopback` share one context.
 - **The control device:** through `NF_CONTROL_CONTEXT` (section 3).
-- Nothing global points at any cable.
+- Only the control directory used at file open and binding changes refers to active bindings.
 
-**What stays global, and why.** `g_NfStreamSerial`, one interlocked LONG. It gives streams labels that are unique across
+**Stream identifiers.** `g_NfStreamSerial` is one driver-wide interlocked LONG. It gives streams labels that are unique across
 cables within a driver load, so "A #17" and "B #17" can't both exist, and the merged log stays unambiguous. It's a label,
 not a counter, so it doesn't reset. Read-only constants and `g_RegistryPath` stay too. Gone: `s_CdoLock`, `s_DeviceCount`,
 `s_ControlDevice`, `s_ControlQueue`, `g_NfAppRing`, `g_NfAppHistory`, `g_NfStreamStats`, `g_NfCaptureTrace`,
@@ -858,7 +833,7 @@ compatibility promise).
 ### 13. Work breakdown and order
 **Ours (driver, protocol, nf-vmic, nf-vmic-test, scripts).** (The nf-vmic item is N1 now; it was P1, which is also a
 run's name.)
-- **D1, per-cable driver** (2-3 days): NF_CABLE in the context; per-cable control devices with the rundown guard and the
+- **D1, per-cable driver** (original estimate 2-3 days): NF_CABLE in the context, per-cable control paths with the rundown guard and the
   refusal rules; the identity and label read from the instance ID in AddDevice; the INF's hardware IDs and names;
   component IDs; the AppFeed gates gone. STATS keeps today's layout for now, read from the cable, and the SDDL stays SY
   and BA. Build plus InfVerif.
@@ -904,27 +879,11 @@ owner agrees.
 ### 14. Verifier and IRQL risks
 1. **The most-tested code moves.** ATTACH, cancel and cleanup races, and the control device's life, go from globals into
    each context. Keep it mechanical, and re-run the full live set (S0a).
-2. **The cable's memory now ends with its binding** while a deleted control device lives on. The rundown guard covers
-   cleanup after the purge, with the refusal rules of section 3. Everything those paths call is DISPATCH-safe.
-3. **One control device deleted while other cables' devices live: a departure from Learn, ours.**
-   - Learn, Using Control Device Objects, Deleting a Control Device Object [V]: "However, the driver must not delete the
-     control device objects until after the framework has deleted the other device objects. To determine when the
-     framework has deleted the other device objects, your driver should provide EvtCleanupCallback functions for those
-     objects." Taken literally, deleting B's control device while A's PnP device lives breaks that rule.
-   - Why we think it safe: WDF deletes per object. For a control device, `FxDevice::DeleteObject` deletes the WDM device
-     object at once (`MxDeleteDevice`, so no new create reaches it) and defers the framework object's destruction until
-     `FxPkgGeneral::CanDestroyControlDevice` sees that device's own open-handle count reach zero; nothing in it is
-     driver-wide [V: WDF source, fxdevice.cpp and fxpkggeneral.cpp]. The rule reads as being about unload order. That is
-     our reading, not documentation.
-   - The gate: S0a's removal cases on B with A attached, under Verifier.
-   - **The fallback,** if Verifier or KMDF objects: one control device for the whole driver, made with the first cable and
-     deleted in the last cable's context cleanup (today's pattern, which keeps Learn's rule), with a per-cable namespace,
-     `\\.\AcxLlCable\<id>`; FILE_DEVICE_SECURE_OPEN applies the device's security to every name under it.
-     EvtDeviceFileCreate looks the id up and binds the file to a refcounted per-cable binding object held in its file
-     context, and the IOCTLs reach the cable through it; ControlPath carries the namespace path. It brings back a driver-wide list of cables under
-     a lock, and the create callback. [C, then: an IU read open of a name under it. Learn says read-only SDDLs grant no
-     traversal, so they "might not be an appropriate descriptor for a device with a namespace" [V: Learn, SDDL for Device
-     Objects].]
+2. **The cable's audio state ends on removal.** Older open files retain a reference to their retired binding. Rundown
+   prevents them from touching the freed audio state after the queue purge.
+3. **Control-device deletion order, resolved 2026-11-30.** The initial design deleted an individual control device when
+   its cable left. Section 3 describes the shared device now used to follow the documented KMDF lifetime. The release
+   validation and removal checks are in [TODO 23](23-driver-validation.md).
 4. **New PASSIVE work in AddDevice:** the instance ID's parse, the interface, its properties (in a system thread
    [V: Learn]), the pool allocations (about 1.05 MB a cable) and the control device. A failure in any of the optional ones (interface,
    properties, control device) costs only that feature.
@@ -956,8 +915,8 @@ owner agrees.
 - A node without an identity shows CM_PROB_FAILED_ADD (31).
 - The update procedure: how to read the image unloading, DiInstallDevice on nodes disabled without persistence, the
   holder listing, and what `pnputil /install` alone does.
-- The access split under IU (P4), the codes P4's sweep expects, low-integrity reads, and one control device deleted while
-  others live, under Verifier (S0a).
+- The access split under IU (P4), the codes P4's sweep expects, low-integrity reads, and one cable removed while another
+  continues streaming under Verifier (S0a).
 
 ### Open questions
 **The owner's decisions (2026-11-25, adopting Astra's answers):** Also: the migrated Cable B keeps both microphones; its existing microphone maps to B's low-latency one (an app's saved choice keeps working) and the Call Microphone appears as a new endpoint; a cable stays pending until Windows shows its expected endpoints, after a restart too; a run stops if it can't put back the user's default devices (keeping the new ones is the user's explicit choice). 1, A's counters reset
@@ -968,9 +927,7 @@ cable, with a one-mic option. 4, aliases (A, B, D...) in the tools and GUI only,
 5, devices made outside the tool adopted only explicitly (shown, then adopted at the user's choice). Also: treat the first
 migration as a device change, recording the old-to-new endpoint mapping and remapping our own saved settings where the
 match is unambiguous; today's app opens the old control path, which the new driver removes, so a direct-output app test
-needs the branch's app and broker. For release (TODO 23): deleting one cable's control device while A's lives departs
-from Learn's documented order; confirm the lifetime arrangement or use the fallback of one shared control device that
-routes by cable id.
+needs the branch's app and broker. The release lifetime check (TODO 23) adopted the shared control device in section 3.
 
 1. **"A's continue."** We read it as: A's counters run on while other cables are removed and re-added, and A's own
    restart is a new binding like any cable's, with the GUI joining the history. If you meant A's counters survive A's own

@@ -152,7 +152,7 @@ fn cable_only(args: &LatencyArgs) -> Result<(), Failure> {
     if let Some(w) = console::CtrlCWatch::default().check() {
         say!("{w}");
     }
-    let result = nf_engine::cable_latency_test(&request);
+    let result = nf_engine::cable_latency_test_at(&request, args.exclusive_probe_frames, args.capture_period_frames);
     console::finished();
     match result {
         Ok(report) => {

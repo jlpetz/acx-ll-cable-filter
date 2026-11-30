@@ -126,8 +126,7 @@ Return Value:
     //
     RETURN_NTSTATUS_IF_FAILED(AcxDriverInitialize(driver, &acxCfg));
 
-    // noise-filter (TODO 19, the per-cable design): nothing driver-wide to set up. Each cable's state, its app ring and its
-    // control device are made in its AddDevice (Device.cpp, Control.cpp); the stream serial starts at 0 in .bss.
+    RETURN_NTSTATUS_IF_FAILED(NfVmic_InitializeControl(driver));
 
     return status;
 }

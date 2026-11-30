@@ -878,7 +878,7 @@ pub(crate) fn mic_wake<C: CaptureSource, D: DriftControl, R: Resampler>(
 
 /// Waits up to `ms` for the mic's event, and for an exclusive output's as well (listed first: when both have fired it's
 /// the one reported, as it has a period to be answered in; the mic's stays set for the next wait).
-fn wait(mic: &CaptureStream, out: &Output, ms: u32) -> Wake {
+pub(crate) fn wait(mic: &CaptureStream, out: &Output, ms: u32) -> Wake {
     let (Some(out_event), Some(mic_event)) = (out.event(), mic.event()) else {
         return Wake { mic: mic.wait(ms), out: false };
     };

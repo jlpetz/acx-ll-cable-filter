@@ -62,9 +62,9 @@ the one package, with one of the three hardware IDs (shared by every cable) and 
 `ROOT\MEDIA\ACXLLCABLE_<label>_<id>_<n>`: the label one to eight of A-Z and 0-9, the id the cable's identity (a GUID's 36
 characters), n an instance number from 1. The driver reads the label and identity there at AddDevice and refuses a node
 without them (STATUS_DEVICE_CONFIGURATION_ERROR, code 31: devcon and Add legacy hardware make `ROOT\MEDIA\NNNN`). Each cable
-has its own app ring and copy, counters, event logs, timer statistics, capture trace and control device,
-`\\.\AcxLlCable_<id>` (the identity in lower case), all in its device's context: removing or re-adding one cable touches no
-other's, and its counters start at zero with each binding (AddDevice). Only the stream serial is driver-wide. The device's
+has its own app ring and copy, counters, event logs, timer statistics, capture trace and public control path,
+`\\.\AcxLlCable_<id>` (the identity in lower case). Opening that path binds the handle to one cable on a shared KMDF
+control device. Removing a cable retires that binding. The other cables continue, and a re-added cable starts with fresh counters. The device's
 friendly name is "ACX-LL-Cable <label>", which Windows can append to each short endpoint name in parentheses. Each
 circuit's component ID is the identity XOR the sample's constant.
 
@@ -110,7 +110,7 @@ before the count is written.
 Every cable works with the filter app closed. Send audio to **LLCable-A In** in a player and select **LLCable-A Out**
 or **LLCable-A Out-5ms** in the receiving application. Both recording ends take the same signal. Substitute the actual
 cable label for A. Older installations list these roles as Speakers, Microphone and Call Microphone. Each cable has its own playback and
-recording pair, loopback memory, format negotiation, app ring and control device, and any cable can be fed directly: a
+recording pair, loopback memory, format negotiation, app ring and control path, and any cable can be fed directly: a
 direct feed takes over that cable's microphones while attached, and the others carry what is played into them.
 
 In the [Windows Playback panel](../doc/design/llcable-windows-playback.png), the blue socket icon marks a cable input.
@@ -270,7 +270,7 @@ history. The SDK reports exact unread frames overwritten by the driver. A graph 
 Opening the tap requires the same driver access as feeding audio. The session broker exposes a read-only mapping and a
 wait-only event. Aggregate diagnostic access cannot open either audio path. A standalone cable performs no tap copies.
 
-The app feed (spike check 4): each cable's control device, `\\.\AcxLlCable_<id>`, takes an app's ring of 48 kHz float32
+The app feed (spike check 4): each cable's control path, `\\.\AcxLlCable_<id>`, takes an app's ring of 48 kHz float32
 stereo frames (page-aligned, 1,024 to 262,144 frames) in one pending METHOD_OUT_DIRECT IOCTL; while one is attached, the microphone endpoint
 plays it instead of the loopback, frame for frame. The request ends with ERROR_OPERATION_ABORTED (a cancel, the issuing thread
 or process exiting, or the handle closed) or ERROR_DEVICE_REMOVED (the device is going away: the app must then close every
@@ -359,9 +359,10 @@ the larger, local-time versions and outrank later builds of the same date until 
    them back (`noise-filter devices` lists the ids). `scripts\Get-EndpointFormat.ps1` shows the device format Windows
    stored for each endpoint.
 
-Needs Visual Studio 2026 (C++ and the WDK extension) and WDK/SDK 10.0.28000. Two WDK checks are switched off in the build
-because their x86 tools fail under VS 2026's 64-bit MSBuild (InfVerif looks for `x86\InfVerif.dll`, ApiValidator's
-`aitstatic.exe` exits 193); InfVerif runs from the WDK's x64 tools instead. From Git Bash, start PowerShell with
+Needs Visual Studio 2026 (C++ and the WDK extension) and WDK/SDK 10.0.28000. `Build-Driver.ps1` runs the WDK's x64 tools
+directly because the MSBuild tasks select a broken x86 tool path on this setup. InfVerif reports INF findings on every build.
+Every Release build, including `-NoSign`, checks the packaged binary with x64 ApiValidator, `aitstatic` and the matching
+universal DDI and module lists. A missing tool or unsupported import stops the build before signing. From Git Bash, start PowerShell with
 `env -u PSModulePath powershell -File ...`: Git Bash's PSModulePath lists PowerShell 7's modules first, which leaves
 Windows PowerShell without its `Cert:` drive.
 

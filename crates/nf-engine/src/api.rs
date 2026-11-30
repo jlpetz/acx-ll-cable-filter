@@ -1192,7 +1192,16 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, EngineError> {
 /// [`Engine`]: COM (MTA) is initialised on this thread for the test, and the thread runs at MMCSS "Pro Audio" while streaming.
 /// Call it from a worker thread: on an STA (UI) thread COM is single-threaded already, and it fails.
 pub fn cable_latency_test(request: &CableLatencyRequest<'_>) -> Result<CableLatencyReport, EngineError> {
-    crate::latency_test::cable_latency_test(request)
+    cable_latency_test_at(request, None, 0)
+}
+
+/// Like [`cable_latency_test`], with the recorder period and playback mode chosen for comparison with a filtered route.
+/// `Some(frames)` requires exclusive playback at exactly that 48 kHz period. `None` opens shared playback.
+/// The recorder is shared. Zero selects its normal period, a positive value requires that many frames.
+pub fn cable_latency_test_at(
+    request: &CableLatencyRequest<'_>, exclusive_probe_frames: Option<u32>, capture_period_frames: u32,
+) -> Result<CableLatencyReport, EngineError> {
+    crate::latency_test::cable_latency_test(request, exclusive_probe_frames, capture_period_frames)
 }
 
 /// Plays the tracks and records the capture endpoint meanwhile, on the calling thread, blocking until the longest track and

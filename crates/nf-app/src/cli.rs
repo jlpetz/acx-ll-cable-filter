@@ -156,6 +156,8 @@ pub struct LatencyArgs {
     /// 0, the default, the endpoint's default period. With `--output-backend driver-ring` the capture is the recording app
     /// that reads the ring, so N sets the reader's packet (TODO 13: the live check at 128 or 160 frames).
     pub capture_period_frames: u32,
+    /// Cable-only playback, exclusive at exactly this period. Omitted for shared playback.
+    pub exclusive_probe_frames: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -624,6 +626,7 @@ fn parse_latency(p: &mut Parser<'_>) -> Result<LatencyArgs, UsageError> {
         (None, None, LatencyMode::VirtualLoop, DEFAULT_REPETITIONS, false, false, false);
     let mut save_blocks = None;
     let mut capture_period_frames = 0;
+    let mut exclusive_probe_frames = None;
     // The first option given that only the test through the filter uses
     let mut filter_option: Option<&str> = None;
     while let Some(arg) = p.next() {
@@ -655,13 +658,17 @@ fn parse_latency(p: &mut Parser<'_>) -> Result<LatencyArgs, UsageError> {
                     save_blocks = Some(std::path::PathBuf::from(text(flag, p.value(flag, inline)?)?));
                     filter_option.get_or_insert(flag);
                 }
-                "--capture-period-frames" => {
+                "--capture-period-frames" | "--exclusive-probe-frames" => {
                     let v = p.value(flag, inline)?;
-                    capture_period_frames = match v.trim().parse::<u32>() {
+                    let frames = match v.trim().parse::<u32>() {
                         Ok(n @ 16..=4_800) => n,
-                        _ => return Err(usage(format!("--capture-period-frames takes a period from 16 to 4800 frames, not '{v}'"))),
+                        _ => return Err(usage(format!("{flag} takes a period from 16 to 4800 frames, not '{v}'"))),
                     };
-                    filter_option.get_or_insert(flag);
+                    if flag == "--exclusive-probe-frames" {
+                        exclusive_probe_frames = Some(frames);
+                    } else {
+                        capture_period_frames = frames;
+                    }
                 }
                 "--settle" => {
                     settle = switch(flag, inline)?;
@@ -680,6 +687,9 @@ fn parse_latency(p: &mut Parser<'_>) -> Result<LatencyArgs, UsageError> {
     // Refused rather than ignored: a --mic or --aec given here would otherwise look as if it had been measured.
     if cable_only && let Some(flag) = filter_option {
         return Err(usage(format!("'latency --cable-only' times the probe-to-capture path alone, without the filter: drop {flag}")));
+    }
+    if exclusive_probe_frames.is_some() && !cable_only {
+        return Err(usage("--exclusive-probe-frames requires --cable-only"));
     }
     check_settle(settle, &engine)?;
     let probe = probe.ok_or_else(|| usage("'latency' needs --probe DEV: the playback device the sweeps are played on"))?;
@@ -701,6 +711,7 @@ fn parse_latency(p: &mut Parser<'_>) -> Result<LatencyArgs, UsageError> {
         settle,
         save_blocks,
         capture_period_frames,
+        exclusive_probe_frames,
     })
 }
 
@@ -1025,7 +1036,11 @@ Usage:
                                  records the capture at IAudioClient3's N frames (with
                                  --output-backend driver-ring, the reader's packet)
   noise-filter latency --cable-only --probe DEV --capture DEV [--reps N]
+                       [--exclusive-probe-frames N] [--capture-period-frames N]
                                  The same sweeps through one cable alone, without the filter
+                                 Shared playback by default. Supply --exclusive-probe-frames
+                                 to match the filtered output's exclusive period at 48 kHz.
+                                 The recorder stays shared. Requested periods must match.
   noise-filter quality --probe DEV --capture DEV [--test noise|echo] [--far DEV] [QUALITY]
                        [--settle] [OPTIONS]
                                  Play a test scene through the filter and measure what it did
@@ -1416,7 +1431,7 @@ mod tests {
     }
 
     /// `latency --capture-period-frames N` (TODO 13): the capture at IAudioClient3's N frames, so the direct route's reader
-    /// runs at a short packet; the default period without it; a period out of range refused; not with --cable-only.
+    /// runs at a short packet. Cable-only can measure the same shared recorder and require an exclusive playback period.
     #[test]
     fn capture_period_frames_is_the_engine_tests_and_checked() {
         let Ok(Command::Latency(l)) = p(&["latency", "--probe", "a", "--capture", "b", "--capture-period-frames", "160"]) else { panic!() };
@@ -1429,8 +1444,21 @@ mod tests {
             let e = err(&["latency", "--probe", "a", "--capture", "b", "--capture-period-frames", bad]);
             assert_eq!(e, format!("--capture-period-frames takes a period from 16 to 4800 frames, not '{bad}'"));
         }
-        let e = err(&["latency", "--cable-only", "--probe", "a", "--capture", "b", "--capture-period-frames", "160"]);
-        assert_eq!(e.rsplit(": ").next(), Some("drop --capture-period-frames"));
+        let Ok(Command::Latency(l)) =
+            p(&["latency", "--exclusive-probe-frames=96", "--capture-period-frames=160", "--cable-only", "--probe", "a", "--capture", "b"])
+        else {
+            panic!()
+        };
+        assert_eq!((l.exclusive_probe_frames, l.capture_period_frames), (Some(96), 160));
+        let Ok(Command::Latency(l)) = p(&["latency", "--cable-only", "--probe", "a", "--capture", "b"]) else { panic!() };
+        assert_eq!((l.exclusive_probe_frames, l.capture_period_frames), (None, 0));
+        assert_eq!(
+            err(&["latency", "--probe", "a", "--capture", "b", "--exclusive-probe-frames", "96"]),
+            "--exclusive-probe-frames requires --cable-only"
+        );
+        assert!(
+            err(&["latency", "--cable-only", "--probe", "a", "--capture", "b", "--exclusive-probe-frames", "0"]).contains("16 to 4800")
+        );
         assert!(help_text().contains("[--capture-period-frames N] [OPTIONS]"));
     }
 

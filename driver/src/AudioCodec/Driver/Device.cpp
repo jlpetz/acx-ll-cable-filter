@@ -968,7 +968,7 @@ Return Value:
 
     // noise-filter (TODO 19, the boot crash breaker): from here the device's own callbacks clear the count (StartCounted);
     // before, a failure clears it now.
-    status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
+    status = NfVmic_CreatePnpDevice(&DeviceInit, &attributes, &device);
     NfBreakerClose(breakerKey, NT_SUCCESS(status) ? FALSE : TRUE, instanceId);
     RETURN_NTSTATUS_IF_FAILED(status);
 
@@ -1048,13 +1048,6 @@ Return Value:
     NfAssignFriendlyName(device, cable);
 
     //
-    // noise-filter (TODO 19, spike check 4; the per-cable design, section 3): the cable's own control device,
-    // \Device\AcxLlCable_<id>, which its context cleanup deletes. A failure there costs this cable's feed only (a name collision:
-    // another node carries the identity); it is reported (ControlStatus) and the cable plays on as a plain cable.
-    //
-    (void)NfVmic_CableAdd(Driver, cable);
-
-    //
     // The driver calls this DDI in its AddDevice callback after creating the PnP
     // device. ACX uses this call to apply any post device settings.
     //
@@ -1091,6 +1084,9 @@ Return Value:
         RETURN_NTSTATUS_IF_FAILED(CodecC_AddStaticCapture(device, &cable->Capture2ComponentId, &capture2CircuitName, L"Out-5ms"));
     }
 
+    // Publish only after the cable's rings, identity and microphone variant are ready to serve. On failure the audio endpoints
+    // still operate as a plain cable. A duplicate identity cannot claim a working cable's existing links.
+    (void)NfVmic_CableAdd(Driver, cable);
     DbgPrintEx(DPFLTR_IHVAUDIO_ID, DPFLTR_INFO_LEVEL, "AudioCodec: cable %ws added (instance %lu, microphones %lu, feed 0x%08X)\n",
                cable->Label, cable->InstanceNumber, cable->Microphones, cable->ControlStatus);
 
@@ -1376,7 +1372,7 @@ Return Value:
 
     //
     // noise-filter (TODO 19, spike check 4; the per-cable design, section 3): first, while the cable's ring and the loopback
-    // ring that STATS reads from are still here: end the cable's app ring and delete its control device, in the design's order
+    // ring that STATS reads from are still here: end the cable's app ring and retire its control binding
     // (NfVmic_CableCleanup), whatever Codec_EvtBusDeviceAdd got to. PASSIVE_LEVEL (a device's cleanup callback). Then the
     // cable's copy: no ring can be published any more, so no stream writes or reads it.
     //
@@ -1427,4 +1423,5 @@ Return Value:
     // here from the step that failed (StartCounted: the removal; StartClearUnflushed: its flush). PASSIVE_LEVEL (a device's
     // cleanup callback).
     NfBreakerClear(device, devCtx);
+    NfVmic_PnpCleanup(&devCtx->Cable);
 }

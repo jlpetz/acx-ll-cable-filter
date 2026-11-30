@@ -28,7 +28,7 @@ use crate::convert::{SampleFormat, from_mono, to_mono};
 use crate::errors::{StreamRole, Warning, describe_refusal, hr};
 use crate::exclusive::{
     EventRender, ExclusiveFormat, ExclusiveRefusal, PeriodDevice, RING_FRAMES, exclusive_or_shared, exclusive_periods, first_exclusive,
-    formats_to_try,
+    formats_to_try, frames_to_hns,
 };
 use crate::pipeline::{CaptureSource, ClockReading, DriverReader, Hr, Packet, RenderSink};
 use crate::timing::Qpc;
@@ -150,6 +150,15 @@ pub(crate) struct OpenInfo {
 }
 
 impl OpenInfo {
+    /// The active shared engine's period. Its format can differ from our 48 kHz client when WASAPI converts.
+    fn read_shared_period(&mut self, client: &AudioClient) -> Result<(), WasapiError> {
+        let (format, frames) = client.get_current_shared_mode_engine_period()?;
+        let rate = format.get_samplespersec();
+        self.period_ms = frames as f32 * 1000.0 / rate as f32;
+        self.period_frames = (f64::from(frames) * f64::from(SAMPLE_RATE) / f64::from(rate)).round() as usize;
+        Ok(())
+    }
+
     pub(crate) fn stream_info(&self) -> StreamInfo {
         StreamInfo {
             device_name: self.name.clone(),
@@ -212,7 +221,7 @@ impl CaptureStream {
     }
 
     fn open_mic_exclusive(device: &Device, name: &str, mix: &WaveFormat, floor: usize) -> Result<Self, ExclusiveRefusal> {
-        let (client, fmt, kind, frames) = open_exclusive(device, Direction::Capture, mix, floor)?;
+        let (client, fmt, kind, frames) = open_exclusive(device, Direction::Capture, mix, ExclusivePeriods::From(floor))?;
         let info = exclusive_info(name, &fmt, frames, kind);
         Self::finish(client, &fmt, true, info).map_err(|e| ExclusiveRefusal::Refused(hr_of(&e)))
     }
@@ -240,7 +249,7 @@ impl CaptureStream {
     }
 
     /// An event-driven capture at IAudioClient3's `period_frames`, in shared mode and the endpoint's DEFAULT processing mode:
-    /// the latency test's `--capture-period-frames` (TODO 13). On the direct driver route the test's capture is the recording
+    /// the latency test's `--capture-period-frames` (TODO 13), or at the current shared period for 0. The test's capture is the recording
     /// app whose packet the ring's reader runs at, and a client gets short driver packets only by asking for them itself (one
     /// beside a small-period helper keeps a driver stream of its own at 10 ms: TODO 19's spike, 2026-11-20 and 22). Refused,
     /// with the periods the endpoint takes, where it doesn't take this one; and where its engine doesn't run at 48 kHz
@@ -248,6 +257,11 @@ impl CaptureStream {
     pub(crate) fn open_events_at(device: &Device, period_frames: u32) -> Result<Self, String> {
         let name = device.get_friendlyname().unwrap_or_default();
         let hr = |e: WasapiError| crate::errors::describe_hr(crate::errors::StreamRole::Capture, hr_of(&e));
+        if period_frames == 0 {
+            let mut cap = Self::open_events(device).map_err(hr)?;
+            cap.info.read_shared_period(&cap.client).map_err(hr)?;
+            return Ok(cap);
+        }
         let mix = device.get_iaudioclient().and_then(|c| c.get_mixformat()).map_err(hr)?;
         if stream_format(&mix).1 {
             return Err(format!(
@@ -265,9 +279,11 @@ impl CaptureStream {
             ));
         }
         client.initialize_shared_audio_stream(&mix, TimingMode::Events, period_frames).map_err(hr)?;
-        // Another client may hold the engine at a different period: report what applies.
-        let actual = client.get_current_shared_mode_engine_period().map(|(_, f)| f).unwrap_or(period_frames);
-        let info = info_for(&name, &mix, actual as usize, true, false, false);
+        let mut info = info_for(&name, &mix, period_frames as usize, true, false, false);
+        info.read_shared_period(&client).map_err(hr)?;
+        if info.period_frames != period_frames as usize {
+            return Err(format!("{name} is recording at {} frames. The test requested {period_frames}.", info.period_frames));
+        }
         Self::finish(client, &mix, true, info).map_err(hr)
     }
 
@@ -398,6 +414,12 @@ pub(crate) struct RenderStream {
 }
 
 impl RenderStream {
+    pub(crate) fn open_shared_probe(device: &Device, buffer_hns: i64) -> Result<Self, WasapiError> {
+        let mut probe = Self::open(device, buffer_hns)?;
+        probe.info.read_shared_period(&probe.client)?;
+        Ok(probe)
+    }
+
     /// A 48 kHz stream: the mix format when it runs at 48 kHz, else 48 kHz f32 with WASAPI's
     /// converter. `buffer_hns` is the capacity; latency is the padding we keep.
     pub(crate) fn open(device: &Device, buffer_hns: i64) -> Result<Self, WasapiError> {
@@ -533,11 +555,11 @@ pub(crate) struct ExclusiveRenderDevice {
 
 impl ExclusiveRenderDevice {
     /// The output in exclusive mode, or why not (the caller falls back to shared mode).
-    pub(crate) fn open(device: &Device, floor: usize) -> Result<Self, ExclusiveRefusal> {
+    pub(crate) fn open(device: &Device, periods: ExclusivePeriods) -> Result<Self, ExclusiveRefusal> {
         let refused = |e: WasapiError| ExclusiveRefusal::Refused(hr_of(&e));
         let name = device.get_friendlyname().unwrap_or_default();
         let mix = device.get_iaudioclient().and_then(|c| c.get_mixformat()).map_err(refused)?;
-        let (client, fmt, kind, period) = open_exclusive(device, Direction::Render, &mix, floor)?;
+        let (client, fmt, kind, period) = open_exclusive(device, Direction::Render, &mix, periods)?;
         let format = sample_format(&fmt).ok_or(ExclusiveRefusal::NoFormat)?;
         // After initialise, before start.
         let event = client.set_get_eventhandle().map_err(refused)?;
@@ -619,7 +641,10 @@ impl Output {
             exclusive,
             StreamRole::Output,
             &name,
-            || ExclusiveRenderDevice::open(device, floor).map(|d| Output::Exclusive(EventRender::new(d, RING_FRAMES))),
+            || {
+                ExclusiveRenderDevice::open(device, ExclusivePeriods::From(floor))
+                    .map(|d| Output::Exclusive(EventRender::new(d, RING_FRAMES)))
+            },
             || RenderStream::open(device, buffer_hns).map(Output::Shared),
         )?;
         if let (Output::Shared(s), Some(Warning::ExclusiveUnavailable { why, .. })) = (&mut out, &warning) {
@@ -849,13 +874,19 @@ fn exclusive_candidates(mix: &WaveFormat) -> impl Iterator<Item = (WaveFormat, E
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ExclusivePeriods {
+    From(usize),
+    Exact(usize),
+}
+
 /// An event-driven exclusive-mode client on `device` (exclusive.rs): each format of [`ExclusiveFormat::ALL`] it takes (all of
 /// them when the check takes none: [`formats_to_try`]), best first, at each of [`exclusive_periods`] (the choice, the
 /// device's minimum, its default), until one initialises ([`first_exclusive`]: a refused period tries the next period, a
 /// refused format the next format, anything else ends it).
 /// Returns the client, its format, which one that is, and the period in frames (its buffer). Not real-time.
 fn open_exclusive(
-    device: &Device, dir: Direction, mix: &WaveFormat, floor: usize,
+    device: &Device, dir: Direction, mix: &WaveFormat, periods: ExclusivePeriods,
 ) -> Result<(AudioClient, WaveFormat, ExclusiveFormat, usize), ExclusiveRefusal> {
     let refused = |e: WasapiError| ExclusiveRefusal::Refused(hr_of(&e));
     let probe = device.get_iaudioclient().map_err(refused)?;
@@ -865,10 +896,23 @@ fn open_exclusive(
         .filter_map(|(want, kind)| probe.is_supported_exclusive_with_quirks(&want).ok().map(|f| (f, kind)))
         .collect();
     let formats = formats_to_try(accepted, || exclusive_candidates(mix).collect());
-    let (default_hns, min_hns) = probe.get_device_period().map_err(refused)?;
+    let choices = match periods {
+        ExclusivePeriods::From(floor) => {
+            let (default_hns, min_hns) = probe.get_device_period().map_err(refused)?;
+            exclusive_periods(default_hns, min_hns, floor)
+        }
+        ExclusivePeriods::Exact(frames) => vec![frames_to_hns(frames)],
+    };
     drop(probe);
-    first_exclusive(&formats, &exclusive_periods(default_hns, min_hns, floor), |(fmt, kind), period_hns| {
-        init_exclusive(device, fmt, &dir, period_hns).map(|(client, frames)| (client, fmt.clone(), *kind, frames))
+    first_exclusive(&formats, &choices, |(fmt, kind), period_hns| {
+        let (client, frames) = init_exclusive(device, fmt, &dir, period_hns)?;
+        // A successful open may round up to a different buffer size, including the alignment retry. Another format may take it exactly.
+        if let ExclusivePeriods::Exact(wanted) = periods
+            && frames != wanted
+        {
+            return Err(hr::AUDCLNT_E_INVALID_DEVICE_PERIOD);
+        }
+        Ok((client, fmt.clone(), *kind, frames))
     })
 }
 

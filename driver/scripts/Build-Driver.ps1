@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     1. MSBuild (x64) with the WDK's own signing off, and two of its checks off: on VS 2026's 64-bit MSBuild, WDK 28000's
-       InfVerif task looks for x86\InfVerif.dll and its ApiValidator's aitstatic exits 193. InfVerif runs here instead,
-       from the WDK's x64 tools (reported, not fatal).
+       InfVerif task looks for x86\InfVerif.dll and its ApiValidator's aitstatic exits 193. This script runs x64 InfVerif
+       (reported, not fatal). Every Release package must pass x64 ApiValidator before signing, including -NoSign builds.
     2. The package: the stamped INF and the .sys, the .sys signed with our test certificate, the catalog made by inf2cat
        for Windows 11 24H2 and Server 2025 (KMDF 1.35's floor), and signed.
     -NoSign skips the signing (a build check only).
@@ -17,7 +17,7 @@
     build rebuilds everything: one of the other size, one after a build that failed or was stopped (the marker then reads
     <size>-incomplete), one with no marker or an empty one. The last package is removed before MSBuild runs, so a build that
     fails there leaves none in out\ to be taken for the size it was asked for. One that stops after the package is made (at
-    InfVerif, if it can't run, or at the signing) leaves the package of the size asked for, unsigned, and the marker
+    validation or signing) leaves the package of the size asked for without a signed catalog, and the marker
     <size>-complete: the next build of that size builds incrementally (nothing to recompile), then packages and signs.
     The INF's DriverVer is the build's start in UTC, both parts: the date (inf2cat refuses one later than UTC today) and the
     time of day as the version, H.m.s.ms (each part within an INF's 0-65535). By date, then version, a later build ranks
@@ -114,6 +114,20 @@ Write-Step 'InfVerif'
 $infverif = Find-WdkTool 'infverif.exe'
 $report = & $infverif /w (Join-Path $pkg $InfName) 2>&1 | Out-String
 if ($LASTEXITCODE -eq 0) { Write-Ok 'clean' } else { Write-Note "reported (not fatal):`n$report" }
+
+if ($Configuration -eq 'Release') {
+    Write-Step 'ApiValidator (x64 Release package)'
+    $tools = Join-Path $Kits "bin\$WdkVersion\x64"
+    $rules = Join-Path $Kits "build\$WdkVersion\universalDDIs\x64"
+    $validator = Join-Path $tools 'ApiValidator.exe'
+    $apis = Join-Path $rules 'UniversalDDIs.xml'
+    $modules = Join-Path $rules 'ModuleWhiteList.xml'
+    foreach ($required in $validator, (Join-Path $tools 'aitstatic.exe'), (Join-Path $tools 'Microsoft.Kits.Drivers.ApiValidator.dll'), $apis, $modules) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Release API validation requires $required" }
+    }
+    & $validator "-DriverPackagePath:$pkg" "-SupportedApiXmlFiles:$apis" "-ModuleWhiteListXmlFiles:$modules" "-ApiExtractorExePath:$tools"
+    if ($LASTEXITCODE -ne 0) { throw "Release API validation failed (exit $LASTEXITCODE); see ApiValidator output above." }
+}
 
 if ($NoSign) {
     Write-Note 'not signed (-NoSign)'

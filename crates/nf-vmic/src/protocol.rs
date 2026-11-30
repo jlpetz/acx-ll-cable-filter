@@ -240,7 +240,7 @@ pub const ATTACH_REFUSALS: [Outcome; 10] = [
     Outcome { ntstatus: 0xC000_009A, name: "STATUS_INSUFFICIENT_RESOURCES", win32: 1450,
               meaning: "the driver couldn't map the ring into system space" },
     Outcome { ntstatus: 0xC000_02B6, name: "STATUS_DEVICE_REMOVED", win32: 1617,
-              meaning: "the driver is going away: close every handle to the control device (an open handle keeps the driver loaded)" },
+              meaning: "the cable is going away. Close its handles and reopen it after it returns" },
     Outcome { ntstatus: 0x8000_0011, name: "STATUS_DEVICE_BUSY", win32: 170,
               meaning: "another ring is attached (`stats` shows its process)" },
     FORMAT_REFUSAL,
@@ -282,18 +282,15 @@ pub const ATTACH_ENDINGS: [Outcome; 2] = [
     Outcome { ntstatus: 0xC000_0120, name: "STATUS_CANCELLED", win32: 995,
               meaning: "cancelled: CancelIoEx, the thread that issued it or its process exiting, or the handle closed" },
     Outcome { ntstatus: 0xC000_02B6, name: "STATUS_DEVICE_REMOVED", win32: 1617,
-              meaning: "the driver is going away: close every handle to the control device (an open handle keeps the driver loaded)" },
+              meaning: "the cable is going away. Close its handles and reopen it after it returns" },
 ];
 
-/// Every request on a handle opened before its control device was deleted (the device went away), from then on: DeviceIoControl
-/// fails at once, the queue being purged. The driver deletes the symbolic link with the device, so a new handle opens on the next
-/// control device, once a PnP device is back (ERROR_FILE_NOT_FOUND until then). The framework destroys the deleted one only once
-/// the last handle to it closes, and until then it keeps the driver loaded.
+/// A request on a retired cable binding. The error can be returned immediately or at overlapped completion. An open file
+/// stays bound to that incarnation even after the same cable is enabled again.
 #[rustfmt::skip]
 pub const QUEUE_PURGED: Outcome = Outcome {
     ntstatus: 0xC000_0184, name: "STATUS_INVALID_DEVICE_STATE", win32: 22,
-    meaning: "this handle is on a control device that was deleted (the driver went away; its queue is purged): close it and open \
-              a new one (an open handle keeps the old device, and the driver, loaded)",
+    meaning: "this cable binding has ended. Close the old handle and reopen the cable when available",
 };
 
 /// What an ATTACH that failed with Win32 error `win32` was refused for. `pending`: the request went pending first, so the code

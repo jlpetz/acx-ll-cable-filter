@@ -11,8 +11,8 @@ Abstract:
 
     One cable's state: everything that was driver-wide before (the app ring, the reader's copy, their counters, the timer
     statistics, the capture-timestamp trace) and what names the cable (its identity, label and instance ID), kept in each
-    device's context (CODEC_DEVICE_CONTEXT.Cable, Public.h) beside its loopback ring. Nothing global points at a cable; only
-    the stream serial stays driver-wide (AppRing.h, g_NfStreamSerial).
+    device's context (CODEC_DEVICE_CONTEXT.Cable, Public.h) beside its loopback ring. A driver-wide directory is used only
+    to bind a control file to a cable when it is opened.
 
     Included by Public.h after LOOPBACK_RING and NF_EVENT_LOG, and before CODEC_DEVICE_CONTEXT. Types only.
 
@@ -80,9 +80,9 @@ typedef struct _NF_APP_CLAIM {
 
 //
 // A cable's app ring (one per cable: NF_CABLE.Ring, in the device's context, non-paged). The capture streams (under the PnP
-// device) and the control device's callbacks (Control.cpp) both reach it; the control device can outlive the context (a
-// deleted control device lives until its last handle closes), which its rundown guard covers (Control.cpp,
-// NF_CONTROL_CONTEXT). Every field, and the copy History points at, is guarded by Lock, a spin lock: the capture timer's DPC
+// device) and the control device's callbacks (Control.cpp) both reach it. File handles can outlive the PnP context.
+// Its binding's rundown guard covers that interval (Control.cpp, NF_CONTROL_CONTEXT). Every field, and the copy History
+// points at, is guarded by Lock, a spin lock: the capture timer's DPC
 // and the cancel routine take it at DISPATCH_LEVEL.
 //
 // Lock order, per cable: Lock, then the same context's LOOPBACK_RING Lock (Public.h); nothing takes them the other way. Two
@@ -220,12 +220,10 @@ typedef struct _NF_CABLE {
     NF_VMIC_STREAM_STATS    StreamStats[NF_VMIC_KINDS];             // the cable's streams' timers: interlocked access only
     NF_VMIC_CAPTURE_TRACE   CaptureTrace;                           // its capture streams' timestamps: interlocked only
 
-    // The cable's control device (Control.cpp): \Device\AcxLlCable_<id>, link \DosDevices\AcxLlCable_<id>. PASSIVE_LEVEL
-    // only (AddDevice and the context cleanup).
-    WDFDEVICE               ControlDevice;                          // NULL: none (ControlStatus says why)
-    WDFQUEUE                ControlQueue;
-    NTSTATUS                ControlStatus;                          // STATUS_SUCCESS, or why there's no control device
-    BOOLEAN                 LinkCreated;                            // this binding made LinkName: only it deletes it
+    // Per-binding queue and namespace entries on the shared control device. Only AddDevice/PnP cleanup access these fields.
+    struct NF_CONTROL_CONTEXT* Control;
+    NTSTATUS                ControlStatus;
+    BOOLEAN                 PnpCounted;                             // includes a cable whose feed failed to initialize
     WCHAR                   DeviceName[NF_CABLE_NAME_CHARS];
     WCHAR                   LinkName[NF_CABLE_NAME_CHARS];
 } NF_CABLE, *PNF_CABLE;
