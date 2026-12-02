@@ -106,8 +106,7 @@ With A and B idle, run
 - **Our stages:**
   - Run in-process through a Rust interface that mirrors CLAP's model (activate with rate and block
     size, process with ports, latency, params, state), so there's no FFI on the hot path.
-  - The standalone `.clap` exports share the native Rust DSP. The mixer supports CLAP as its sole external effect format.
-    Users with a VST3-only effect need a CLAP build from its developer or a separately compatible third-party bridge.
+  - The standalone `.clap` exports share the native Rust DSP. The mixer currently loads external effects in CLAP format.
     For authors, `clap-wrapper` can package a CLAP for a VST3 host. [clap-wrapper](https://github.com/free-audio/clap-wrapper)
   - In those hosts, routing the speaker reference to the AEC's sidechain is the user's job.
 - **Users can swap stages:** a third-party CLAP denoiser can replace ours.
@@ -198,10 +197,24 @@ threshold those samples. The mixer's manual destination mute already silences th
   - `clap-wrapper` (MIT) lets authors ship the same plugin as VST3.
 - **VST3:**
   - The SDK has been MIT since 3.8.0 (2025-10-20); latest 3.8.1.
-  - The Rust `vst3` crate 0.3.0 (MIT/Apache) is raw unsafe COM bindings, so we'd write the host
-    layer. `vst3-sys` is still GPLv3, and so is nih-plug's VST3 export.
-  - The mixer supports third-party effects in CLAP format. A VST3-only binary needs a separate bridge or an author-provided CLAP build.
+  - The Rust `vst3` crate provides low-level bindings. A higher-level Rust host library is an option for the deferred trial below.
 - **VST2:** not distributable without a pre-October-2018 Steinberg agreement. No.
+
+### When to revisit VST3 hosting
+
+The owner deferred the trial on 2026-12-02. Start it only when our project or a user needs a named Windows VST3 effect and
+there is no practical CLAP route for that use. A working CLAP build from the author or a bridge that can select, configure
+and recall that effect in our mixer would already meet the need.
+
+If that case arises, try the named effect with a Rust VST3 loader inside `nf-fx-host`. Select the loader where the worker
+currently opens a CLAP file. Reuse the rack, shared audio buffers, latency reporting and dry fallback. Our own effects continue
+to export as CLAP. One candidate is the MIT-licensed `vst3-host`. Its `process_audio` method currently takes a lock to update
+its meters on every block, so check the chosen version for a lock-free path that fits our audio thread.
+[Rust VST3 host](https://github.com/HelgeSverre/rust-vst3-host) · [Audio processing code](https://github.com/HelgeSverre/rust-vst3-host/blob/main/vst3-host/src/plugin.rs#L1964-L1989)
+
+Use the requested effect and its actual settings for the Windows trial. Check that it processes audio, responds to changes
+and sounds the same after reopening a saved mix. Measure the added delay, check that a parallel dry send stays aligned,
+and exercise the existing fallback if the worker exits. Use those results to decide whether to ship the loader.
 
 ## Isolation
 - **Real-time rules for plugins are advisory, never enforced** (CLAP: avoid malloc, locks and I/O
