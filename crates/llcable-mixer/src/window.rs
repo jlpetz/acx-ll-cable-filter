@@ -14,6 +14,7 @@ use nf_gui::mixer_meter::{MeterMode, MeterPalette};
 use windows_reactor::*;
 
 use crate::desk;
+use crate::patch::bundled::Bundled;
 use crate::patch::{self, Channels, Inventory, Kind, Plugin, Preset, Settings, Stage, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub enum StageEdit {
     Key(usize, String),
     Plugin(usize, Box<Plugin>),
     Param(usize, u32, f64),
+    Colour(usize, f64, f64),
+    VoiceAxis(usize, usize, f32),
 }
 
 pub enum Edit {
@@ -94,7 +97,7 @@ pub enum Msg {
     RouteTick,
     CableSamples(u64, Samples),
     OpenLegacy,
-    ChoosePlugin(Scope, usize),
+    ChoosePlugin(Scope, usize, Option<Bundled>),
     Chosen(Scope, usize, Result<Option<Box<Plugin>>, String>),
     Width(f64),
 }
@@ -388,6 +391,29 @@ impl Mixer {
                     }
                     StageEdit::Key(i, key) if i < stages.len() => stages[i].key = Some(key),
                     StageEdit::Plugin(i, plugin) if stages.get(i).is_some_and(|s| s.kind == Kind::Clap) => stages[i].clap = Some(*plugin),
+                    StageEdit::Colour(i, x, y) => {
+                        if let Some(s) = stages.get_mut(i)
+                            && (-1.0..=1.0).contains(&x)
+                            && (-1.0..=1.0).contains(&y)
+                        {
+                            if s.kind == Kind::VoiceColour {
+                                s.axes = Some([x as f32, y as f32]);
+                            } else if let Some(p) = s.clap.as_mut()
+                                && p.voice_colour().is_some()
+                            {
+                                p.params.extend([(0, x), (1, y)]);
+                            }
+                        }
+                    }
+                    StageEdit::VoiceAxis(i, axis, v) if axis < 2 => {
+                        if let Some(s) = stages.get_mut(i) {
+                            let mut point = s.creative_axes();
+                            point[axis] = v;
+                            if s.valid_axes(point) {
+                                s.axes = Some(point);
+                            }
+                        }
+                    }
                     StageEdit::Param(i, id, v) => {
                         if let Some(p) = stages.get_mut(i).and_then(|s| s.clap.as_mut())
                             && let Some(param) = p.info.params.iter().find(|p| p.id == id)
@@ -720,25 +746,28 @@ impl Component for Mixer {
             }
             Msg::CableSamples(generation, samples) => self.monitor.received(generation, samples),
             Msg::OpenLegacy => self.open_legacy(),
-            Msg::ChoosePlugin(scope, i) if !self.busy && !self.choosing => {
+            Msg::ChoosePlugin(scope, slot, bundled) if !self.busy && !self.choosing => {
                 self.choosing = true;
                 let owner = nf_gui::effect_picker::owner();
                 let fallback = scope.clone();
                 cx.spawn_background_with_rejection(
                     move |_| {
-                        let result = nf_gui::effect_picker::choose(owner).and_then(|path| {
-                            path.map(|path| {
-                                let info = llcable_effects::inspect_clap(&path, None)?;
-                                Ok(Box::new(Plugin { path, info, params: Default::default() }))
-                            })
-                            .transpose()
-                        });
-                        Msg::Chosen(scope, i, result)
+                        let result = match bundled {
+                            Some(effect) => effect.inspect().map(|p| Some(Box::new(p))),
+                            None => nf_gui::effect_picker::choose(owner).and_then(|path| {
+                                path.map(|path| {
+                                    let info = llcable_effects::inspect_clap(&path, None)?;
+                                    Ok(Box::new(Plugin { path, info, params: Default::default() }))
+                                })
+                                .transpose()
+                            }),
+                        };
+                        Msg::Chosen(scope, slot, result)
                     },
-                    Msg::Chosen(fallback, i, Err("Could not open the plug-in picker.".into())),
+                    Msg::Chosen(fallback, slot, Err("Could not inspect the plug-in. Try again.".into())),
                 );
             }
-            Msg::ChoosePlugin(_, _) => {}
+            Msg::ChoosePlugin(..) => {}
             Msg::Chosen(scope, i, result) => {
                 self.choosing = false;
                 match result {

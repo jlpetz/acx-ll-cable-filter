@@ -14,8 +14,7 @@ struct Plugin {
 
 impl VoiceModel for Plugin {
     fn intrinsic_delay_frames(&self) -> Option<usize> {
-        // The host accepts zero-latency plugins and supplies the previous hop's wet result or its matching dry fallback.
-        Some(nf_core::BLOCK)
+        Some(self.client.latency_frames() as usize)
     }
 
     fn process(&mut self, input: &Block, output: &mut Block) {
@@ -28,7 +27,7 @@ impl VoiceModel for Plugin {
     }
 }
 
-/// Construct on a control thread. Only this branch incurs the mono conversion and two 480-frame hops of delay.
+/// Construct on a control thread. The mono adapter and isolated worker each buffer a hop, plus the plugin's declared delay.
 pub fn clap_voice(path: &Path, plugin_id: Option<&str>, params: &[(u32, f64)]) -> Result<Effect, String> {
     clap_voice_controlled(path, plugin_id, params).map(|(effect, _)| effect)
 }

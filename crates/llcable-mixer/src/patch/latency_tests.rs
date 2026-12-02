@@ -6,6 +6,55 @@ use nf_stages::synth::{Voice, speech_like};
 use super::{CableId, Destination, Inventory, Kind, Plan, Settings, Source, Stage, plan, plan_reusing};
 
 #[test]
+fn native_voice_edits_keep_stereo_history_and_compensation_on_the_dry_send() {
+    use llcable_control::routing::Effect;
+    use llcable_effects::{CREATIVE_VOICE_DELAY_FRAMES, CreativeVoice, creative_voice_controlled};
+
+    let inv = super::tests::inventory();
+    let [wet, mix] = [1, 2].map(|n| CableId(n).to_string());
+    const PACKET: usize = 137;
+    for (kind, mode) in [(Kind::VoiceColour, CreativeVoice::Colour), (Kind::Scream, CreativeVoice::Scream)] {
+        let mut settings = Settings::default();
+        settings.toggle(&wet, "mic");
+        settings.toggle(&mix, "out1");
+        settings.toggle(&mix, "mic");
+        settings.mixes.get_mut(&mix).unwrap().sends[1].after_effects = false;
+        let stage = Stage::new(kind);
+        let [x, y] = stage.creative_axes();
+        let (Effect::Custom(mut reference), handle) = creative_voice_controlled(mode, x, y).unwrap() else { unreachable!() };
+        settings.mixes.get_mut(&wet).unwrap().effects = vec![stage];
+        let initial = plan(&settings, &inv).unwrap();
+        let [a, b] = initial.config.output_buses[..] else { panic!("two outputs") };
+        let mut graph = Router::new_with_alignment_modes(48_000, PACKET, 1, initial.config.buses, &initial.config.align_inputs).unwrap();
+        graph.prepare_thread();
+        let signal: Vec<_> = (0..8500).map(|i| [((i * 13 % 113) as f32) / 512.0, ((i * 17 % 173) as f32) / 512.0]).collect();
+        for (p, input) in signal.chunks(PACKET).enumerate() {
+            if p == 19 {
+                settings.mixes.get_mut(&wet).unwrap().effects[0].axes = Some([0.4, 0.8]);
+                let edit = plan_reusing(&settings, &inv, &initial.channels).unwrap();
+                assert_eq!(edit.parameters.len(), 1);
+                let mut replacement =
+                    Router::new_with_alignment_modes(48_000, PACKET, 1, edit.config.buses, &edit.config.align_inputs).unwrap();
+                graph.activate_edit(&mut replacement, &edit.retained).unwrap();
+                for change in edit.parameters {
+                    change.apply();
+                }
+                handle.set(0.4, 0.8);
+            }
+            graph.process_stereo(&[input]).unwrap();
+            let mut expected = input.to_vec();
+            reference.process(&mut expected, None);
+            assert_eq!(graph.output(a).unwrap(), expected);
+            let sum = graph.output(b).unwrap();
+            for (offset, &frame) in sum.iter().enumerate() {
+                let dry_frame = (p * PACKET + offset).checked_sub(CREATIVE_VOICE_DELAY_FRAMES).map_or([0.; 2], |i| signal[i]);
+                assert_eq!(frame, [expected[offset][0] + dry_frame[0], expected[offset][1] + dry_frame[1]]);
+            }
+        }
+    }
+}
+
+#[test]
 fn adding_rnnoise_after_running_aec_matches_cold_patch_latency_and_keeps_a_continuous() {
     const RATE: usize = 48_000;
     let [a, b] = [CableId(1), CableId(2)];

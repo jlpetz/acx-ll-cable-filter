@@ -40,8 +40,18 @@ unsafe extern "C" fn is_audio(host: *const clap_host) -> bool {
     unsafe { GetCurrentThreadId() == state(host).audio.load(Relaxed) }
 }
 static THREADS: clap_host_thread_check = clap_host_thread_check { is_main_thread: Some(is_main), is_audio_thread: Some(is_audio) };
+// CLAP permits latency changes during activate. Plugin::open always reads the final value when activate returns.
+unsafe extern "C" fn latency_changed(_: *const clap_host) {}
+static LATENCY: clap_host_latency = clap_host_latency { changed: Some(latency_changed) };
 unsafe extern "C" fn extension(_: *const clap_host, id: *const c_char) -> *const c_void {
-    if !id.is_null() && unsafe { CStr::from_ptr(id) } == CLAP_EXT_THREAD_CHECK { (&raw const THREADS).cast() } else { null() }
+    if id.is_null() {
+        return null();
+    }
+    match unsafe { CStr::from_ptr(id) } {
+        id if id == CLAP_EXT_THREAD_CHECK => (&raw const THREADS).cast(),
+        id if id == CLAP_EXT_LATENCY => (&raw const LATENCY).cast(),
+        _ => null(),
+    }
 }
 unsafe extern "C" fn request_callback(host: *const clap_host) {
     unsafe {
@@ -229,18 +239,16 @@ impl Plugin {
             }
             let inputs = instance.channels(true)?;
             let outputs = instance.channels(false)?;
-            let info = EffectInfo { id: text(desc.id)?, name: text(desc.name)?, params: instance.parameters()? };
-            info.validate()?;
             if !raw.activate.ok_or("Missing CLAP activate")?(raw, 48000., BLOCK as u32, BLOCK as u32) {
                 return Err("Effect refused 48 kHz, 480-frame activation".into());
             }
             instance.active = true;
-            if let Some(latency) = instance.ext::<clap_plugin_latency>(CLAP_EXT_LATENCY) {
-                let frames = latency.get.ok_or("Missing CLAP latency query")?(raw);
-                if frames != 0 {
-                    return Err(format!("Effect adds {frames} samples of latency. This host currently supports zero-latency effects."));
-                }
-            }
+            let latency_frames = match instance.ext::<clap_plugin_latency>(CLAP_EXT_LATENCY) {
+                Some(latency) => latency.get.ok_or("Missing CLAP latency query")?(raw),
+                None => 0,
+            };
+            let info = EffectInfo { id: text(desc.id)?, name: text(desc.name)?, params: instance.parameters()?, latency_frames };
+            info.validate()?;
             Ok(Self { instance, info, inputs, outputs })
         }
     }

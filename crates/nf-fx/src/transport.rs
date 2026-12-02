@@ -19,6 +19,7 @@ const WRITING: u32 = 1;
 const INPUT: u32 = 2;
 const WORKING: u32 = 3;
 const READY: u32 = 4;
+const DRY: u32 = 5;
 const HELPER_READY: u32 = 1;
 const HELPER_FAILED: u32 = 2;
 
@@ -46,10 +47,10 @@ impl Slot {
         true
     }
     pub(crate) fn available(&self, seq: u64) -> bool {
-        self.state.load(Acquire) == READY && self.sequence.load(Relaxed) == seq
+        matches!(self.state.load(Acquire), READY | DRY) && self.sequence.load(Relaxed) == seq
     }
     pub(crate) fn read_output(&self, seq: u64, out: &mut [f32; BLOCK]) -> bool {
-        if !self.available(seq) {
+        if self.state.load(Acquire) != READY || self.sequence.load(Relaxed) != seq {
             return false;
         }
         for (dst, src) in out.iter_mut().zip(&self.audio) {
@@ -296,6 +297,7 @@ fn work(shared: &Shared, wake: Wake, done: Wake) -> Result<(), String> {
             shared.status.store(HELPER_READY, Release);
             let mut last = 0;
             let mut epoch = 0;
+            let mut dry_until = 0;
             let mut input = [0.; BLOCK];
             let mut output = [0.; BLOCK];
             while shared.stop.load(Acquire) == 0 && !main.restart_requested() {
@@ -306,13 +308,21 @@ fn work(shared: &Shared, wake: Wake, done: Wake) -> Result<(), String> {
                 };
                 // The epoch belongs to this specific block; a pending pre-reset request cannot consume the reset.
                 let current_epoch = slot.epoch.load(Relaxed);
-                if seq != last + 1 || epoch != current_epoch {
+                if epoch != current_epoch || seq != last + 1 {
                     processor.reset();
+                    // After a missed input the plugin has lost history that still exists on the dry path. Feed it real
+                    // input while the parent plays delayed dry, until a full output block derives from post-gap audio.
+                    // An explicit reset clears the parent's history as well.
+                    dry_until = if epoch == current_epoch { seq + u64::from(info.latency_frames.div_ceil(BLOCK as u32)) } else { 0 };
                 }
                 epoch = current_epoch;
                 let notify = slot.notify.load(Relaxed) != 0;
                 processor.process(&input, &mut output, &shared.values)?;
-                slot.finish(&output);
+                if seq < dry_until {
+                    slot.state.store(DRY, Release);
+                } else {
+                    slot.finish(&output);
+                }
                 // Live processing polls the slot at its scheduled deadline and never waits on `done`.
                 if notify {
                     done.signal();
@@ -351,7 +361,7 @@ mod tests {
     fn grouped_capture_delivers_every_effect_block_in_order() {
         use crate::{BlockDelay, BlockStatus};
         for depth in 1..=MAX_DEPTH {
-            let mut delay = BlockDelay::new();
+            let mut delay = BlockDelay::new(0);
             delay.depth = depth;
             let slots = std::array::from_fn(|_| slot());
             let mut latest = 0;

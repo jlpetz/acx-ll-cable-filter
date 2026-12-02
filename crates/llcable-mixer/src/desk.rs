@@ -1,4 +1,5 @@
 //! The control panel stays passive. Mixer and Wiring are two editors of the same saved patch.
+mod colour_pad;
 #[cfg(test)]
 mod metric_tests;
 mod metrics;
@@ -9,6 +10,7 @@ use llcable_control::routing::AlignmentMode;
 use nf_gui::mixer_meter::{self, MeterMode, MeterPalette};
 use windows_reactor::*;
 
+use crate::patch::bundled::Bundled;
 use crate::patch::{Destination, Inventory, Kind, Source, Stage, Theme};
 use crate::window::{Edit, EffectsCheck, Mixer, Msg, Page, Scope, StageEdit, recording_ports};
 
@@ -310,17 +312,62 @@ fn stage_action(cx: &ViewContext<Mixer>, scope: &Scope, name: &str, enabled: boo
     let scope = scope.clone();
     button(cx, name, false, enabled, move || Msg::Edit(Edit::Stage(scope.clone(), action())))
 }
+fn voice_pad(cx: &ViewContext<Mixer>, scope: &Scope, i: usize, enabled: bool, point: (f64, f64)) -> View {
+    let target = scope.clone();
+    let on_commit = cx.callback(move |(x, y)| Msg::Edit(Edit::Stage(target.clone(), StageEdit::Colour(i, x, y))));
+    col(vec![
+        colour_pad::view(point, enabled, on_commit),
+        stage_action(cx, scope, "Centre voice", enabled && point != (0.0, 0.0), move || StageEdit::Colour(i, 0.0, 0.0)),
+    ])
+}
+
+fn axis_slider(name: &str, value: f64, minimum: f64, enabled: bool, edit: Callback<f64>) -> View {
+    let percent = (value * 100.0).round();
+    Slider::new()
+        .automation_name(name)
+        .is_enabled(enabled)
+        .minimum(minimum * 100.0)
+        .maximum(100.0)
+        .step_frequency(1.0)
+        .value(percent)
+        .on_value_changed(move |v: f64| {
+            if v != percent {
+                let _ = edit.call(v / 100.0);
+            }
+        })
+        .slot(SliderSlot::Header, format!("{name} · {percent:.0}%"))
+}
+
 fn clap_controls(app: &Mixer, cx: &ViewContext<Mixer>, scope: &Scope, i: usize, s: &Stage) -> View {
     let pick = scope.clone();
-    let mut controls =
-        vec![button(cx, "Choose CLAP file…", false, !app.busy && !app.choosing, move || Msg::ChoosePlugin(pick.clone(), i))];
+    let enabled = !app.busy && !app.choosing;
+    let mut controls = vec![button(cx, "Choose CLAP file…", false, enabled, move || Msg::ChoosePlugin(pick.clone(), i, None))];
     if let Some(p) = &s.clap {
-        controls.push(caption(format!("{} · isolated mono host", p.path.display())));
+        controls.push(caption(format!(
+            "{} · mono · isolated worker 10 ms · plug-in delay {:.1} ms",
+            p.path.display(),
+            f64::from(p.info.latency_frames) / 48.0
+        )));
+        if let Some(point) = p.voice_colour() {
+            controls.push(voice_pad(cx, scope, i, enabled, point));
+        }
         for param in p.info.params.iter().filter(|p| p.min.is_finite() && p.max.is_finite() && p.min < p.max && p.default.is_finite()) {
             let value = p.params.get(&param.id).copied().unwrap_or(param.default).clamp(param.min, param.max);
             let (scope, id) = (scope.clone(), param.id);
             let sender = cx.sender();
+            if p.scream_axis(id) {
+                controls.push(axis_slider(
+                    &param.name,
+                    value,
+                    0.0,
+                    enabled,
+                    cx.callback(move |v| Msg::Edit(Edit::Stage(scope.clone(), StageEdit::Param(i, id, v)))),
+                ));
+                continue;
+            }
             let field = NumberBox::new()
+                .is_enabled(enabled)
+                .automation_name(format!("{} · {}", p.info.name, param.name))
                 .minimum(param.min)
                 .maximum(param.max)
                 .value(value)
@@ -334,6 +381,13 @@ fn clap_controls(app: &Mixer, cx: &ViewContext<Mixer>, scope: &Scope, i: usize, 
                 })
                 .slot(NumberBoxSlot::Header, param.name.as_str());
             controls.push(field);
+        }
+    } else {
+        for effect in Bundled::ALL {
+            let scope = scope.clone();
+            controls.push(button(cx, format!("Use bundled {}", effect.name()), false, enabled, move || {
+                Msg::ChoosePlugin(scope.clone(), i, Some(effect))
+            }));
         }
     }
     col(controls)
@@ -368,6 +422,26 @@ fn stage_stack(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, scope: &Sc
                 controls.push(slider(cx, format!("{name} · {db:+} dB"), db, -18, 18, move |v| {
                     Msg::Edit(Edit::Stage(target.clone(), StageEdit::Band(i, band, v)))
                 }));
+            }
+        }
+        if matches!(s.kind, Kind::VoiceColour | Kind::Scream) {
+            let enabled = !app.busy && !app.choosing;
+            let [x, y] = s.creative_axes().map(f64::from);
+            let (names, min) = if s.kind == Kind::VoiceColour {
+                controls.push(voice_pad(cx, scope, i, enabled, (x, y)));
+                (["Pitch", "Tone"], -1.0)
+            } else {
+                (["Depth", "Rasp"], 0.0)
+            };
+            for (axis, (name, value)) in names.into_iter().zip([x, y]).enumerate() {
+                let target = scope.clone();
+                controls.push(axis_slider(
+                    name,
+                    value,
+                    min,
+                    enabled,
+                    cx.callback(move |v| Msg::Edit(Edit::Stage(target.clone(), StageEdit::VoiceAxis(i, axis, v as f32)))),
+                ));
             }
         }
         if matches!(s.kind, Kind::Duck | Kind::Aec) {
@@ -408,6 +482,7 @@ fn stage_stack(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, scope: &Sc
     let target = scope.clone();
     let add = ComboBox::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
+        .is_enabled(!app.choosing && !app.busy)
         .items_source(Kind::ALL.iter().map(|k| k.title()))
         .on_selection_changed(move |choice: Option<usize>| {
             if let Some(kind) = choice.and_then(|i| Kind::ALL.get(i)) {
@@ -415,7 +490,7 @@ fn stage_stack(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, scope: &Sc
             }
         })
         .slot(ComboBoxSlot::Header, "Add effect");
-    items.push(View::keyed_fragment([(format!("add-{}", stages.len()), add)]));
+    items.push(View::keyed_fragment([(format!("add-{}-{}", stages.len(), app.choosing), add)]));
     col(items)
 }
 

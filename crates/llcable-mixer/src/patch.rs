@@ -1,4 +1,6 @@
 //! The session document contains stable endpoint selectors and cable identities. Device-list indexes are never saved.
+pub mod bundled;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
@@ -7,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use llcable_audio::RouteConfig;
-use llcable_control::routing::{AlignmentMode, Bus, Ducking, Effect, Send as AudioSend, StageMeter, Tap};
+use llcable_control::routing::{AlignmentMode, Bus, Ducking, Effect, Input, PacketEffect, Send as AudioSend, StageMeter, Tap};
 use llcable_control::voice::{DeviceInfo, Flow};
 use llcable_control::{CableId, CableInfo};
-use llcable_effects::{EffectInfo, FxControl};
+use llcable_effects::{CreativeControl, CreativeVoice, EffectInfo, FxControl};
 use nf_gui::mixer_meter::{MeterMode, MeterPalette};
 use serde::{Deserialize, Serialize};
 
@@ -53,11 +55,24 @@ pub enum Kind {
     Duck,
     Aec,
     Clap,
+    VoiceColour,
+    Scream,
 }
 
 impl Kind {
-    pub const ALL: [Self; 9] =
-        [Self::Gain, Self::Equalizer, Self::Rnnoise, Self::Sonora, Self::Gate, Self::AutoGain, Self::Duck, Self::Aec, Self::Clap];
+    pub const ALL: [Self; 11] = [
+        Self::Gain,
+        Self::Equalizer,
+        Self::VoiceColour,
+        Self::Scream,
+        Self::Rnnoise,
+        Self::Sonora,
+        Self::Gate,
+        Self::AutoGain,
+        Self::Duck,
+        Self::Aec,
+        Self::Clap,
+    ];
 
     fn uses_voice_adapter(self) -> bool {
         matches!(self, Self::Aec | Self::Rnnoise | Self::Sonora | Self::AutoGain | Self::Clap)
@@ -74,6 +89,8 @@ impl Kind {
             Self::Duck => "Sidechain ducking",
             Self::Aec => "Sonora echo cancellation",
             Self::Clap => "CLAP plug-in",
+            Self::VoiceColour => "Voice Colour",
+            Self::Scream => "Scream",
         }
     }
 }
@@ -88,6 +105,8 @@ pub struct Stage {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clap: Option<Plugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axes: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +120,8 @@ impl Stage {
     fn same_processor(&self, other: &Self) -> bool {
         if self.kind == Kind::Clap && other.kind == Kind::Clap {
             self.clap.as_ref().zip(other.clap.as_ref()).is_some_and(|(a, b)| a.path == b.path && a.info.id == b.info.id)
+        } else if matches!(self.kind, Kind::VoiceColour | Kind::Scream) {
+            self.kind == other.kind
         } else {
             self == other
         }
@@ -116,7 +137,20 @@ impl Stage {
             Kind::Duck => 12,
             _ => 0,
         };
-        Self { kind, enabled: true, db, eq_db: [0; 3], key: None, clap: None }
+        Self { kind, enabled: true, db, eq_db: [0; 3], key: None, clap: None, axes: None }
+    }
+
+    pub fn creative_axes(&self) -> [f32; 2] {
+        self.axes.unwrap_or(if self.kind == Kind::Scream { [0.6, 0.35] } else { [0.0, 0.0] })
+    }
+
+    pub fn valid_axes(&self, axes: [f32; 2]) -> bool {
+        let range = match self.kind {
+            Kind::VoiceColour => -1.0..=1.0,
+            Kind::Scream => 0.0..=1.0,
+            _ => return false,
+        };
+        axes.iter().all(|v| range.contains(v))
     }
 }
 
@@ -349,8 +383,8 @@ struct ActiveRack {
     meters: Range<usize>,
     /// Standalone delays before grouping, for compiling a retained voice prefix without reopening models or plugins.
     latencies: Vec<Option<usize>>,
-    /// Active CLAP stages by their logical position, including when several processors share a packet adapter.
-    plugins: BTreeMap<usize, FxControl>,
+    /// Parameter controls by logical stage, including when several processors share a packet adapter.
+    controls: BTreeMap<usize, StageControl>,
     // Logical stages in the compiled processor, including a previously used tail that was deactivated live.
     width: usize,
 }
@@ -372,17 +406,27 @@ pub struct Plan {
     pub parameters: Vec<ParameterEdit>,
 }
 
-pub struct ParameterEdit {
-    control: FxControl,
-    values: Vec<(u32, f64)>,
+#[derive(Clone)]
+enum StageControl {
+    Clap(FxControl),
+    Voice(CreativeControl),
+}
+
+pub enum ParameterEdit {
+    Clap(FxControl, Vec<(u32, f64)>),
+    Voice(CreativeControl, [f32; 2]),
 }
 
 impl ParameterEdit {
     pub fn apply(self) {
-        for (id, value) in self.values {
-            // The live instance's immutable descriptors were checked during planning. This store never touches the plugin thread.
-            let set = self.control.set_parameter(id, value);
-            debug_assert!(set);
+        match self {
+            Self::Clap(control, values) => {
+                for (id, value) in values {
+                    let set = control.set_parameter(id, value);
+                    debug_assert!(set);
+                }
+            }
+            Self::Voice(control, [x, y]) => control.set(x, y),
         }
     }
 }
@@ -476,12 +520,30 @@ fn ordered_outputs<'a>(settings: &Settings, inv: &'a Inventory) -> Result<Vec<&'
     Ok(sorted.into_iter().filter_map(|id| inv.outputs.iter().find(|o| o.id == id)).collect())
 }
 
-fn build_effect(stage: &Stage, key: Option<Tap>, i: usize, plugins: &mut BTreeMap<usize, FxControl>) -> Result<Effect, String> {
+// During graph planning the router needs the retained packet processor's delay before it moves the original into this slot.
+struct RetainedPacket(Option<usize>);
+
+impl PacketEffect for RetainedPacket {
+    fn latency_frames(&self, stage: usize) -> Option<usize> {
+        (stage == 0).then_some(self.0).flatten()
+    }
+
+    fn process(&mut self, _: &mut [[f32; 2]], _: Option<Input<'_>>) {}
+}
+
+fn build_effect(stage: &Stage, key: Option<Tap>, i: usize, controls: &mut BTreeMap<usize, StageControl>) -> Result<Effect, String> {
     match stage.kind {
         Kind::Gain if (-60..=12).contains(&stage.db) => Ok(Effect::Gain(10_f32.powf(f32::from(stage.db) / 20.0))),
         Kind::Equalizer => {
             let [low_db, mid_db, high_db] = stage.eq_db.map(f32::from);
             llcable_effects::equalizer(llcable_effects::EqSettings { low_db, mid_db, high_db })
+        }
+        Kind::VoiceColour | Kind::Scream => {
+            let [x, y] = stage.creative_axes();
+            let mode = if stage.kind == Kind::VoiceColour { CreativeVoice::Colour } else { CreativeVoice::Scream };
+            let (effect, control) = llcable_effects::creative_voice_controlled(mode, x, y)?;
+            controls.insert(i, StageControl::Voice(control));
+            Ok(effect)
         }
         Kind::Rnnoise => Ok(llcable_effects::noise_reduction()),
         Kind::Sonora => llcable_effects::sonora_noise_reduction(),
@@ -490,8 +552,8 @@ fn build_effect(stage: &Stage, key: Option<Tap>, i: usize, plugins: &mut BTreeMa
         Kind::Clap => {
             let p = stage.clap.as_ref().ok_or("Choose a CLAP file in the effect rack.")?;
             let params: Vec<_> = p.params.iter().map(|(&id, &v)| (id, v)).collect();
-            let (effect, control) = llcable_effects::clap_voice_controlled(&p.path, Some(&p.info.id), &params)?;
-            plugins.insert(i, control);
+            let (effect, control) = llcable_effects::clap_voice_controlled(&p.load_path()?, Some(&p.info.id), &params)?;
+            controls.insert(i, StageControl::Clap(control));
             Ok(effect)
         }
         Kind::Gate => llcable_effects::gate(f32::from(stage.db)),
@@ -535,14 +597,14 @@ impl PlannedBus {
     ) -> Result<Bus, String> {
         let start = channels.meters.len();
         let mut effects = Vec::new();
-        let mut plugins = BTreeMap::new();
+        let mut controls = BTreeMap::new();
         let active = self.effects.stages.len();
         let mut latencies = Vec::with_capacity(active);
         let mut width = active;
         if let Some(old) = previous
             && let Some(rack) = old.racks.get(&self.id)
             && rack.effects.reusable_as(&self.effects, retained, matches!(self.id, RackId::Source(..)))
-            && rack.plugins.range(..active).all(|(_, control)| !control.failed())
+            && !rack.controls.range(..active).any(|(_, control)| matches!(control, StageControl::Clap(c) if c.failed()))
         {
             retained.push((rack.bus, bus));
             let keep = active.min(rack.effects.stages.len());
@@ -550,24 +612,43 @@ impl PlannedBus {
             let old_meters = &old.meters[rack.meters.clone()];
             for (i, ((stage, key), label)) in self.effects.stages.iter().zip(self.labels).enumerate() {
                 let (effect, meter) = if i >= keep {
-                    let effect = build_effect(stage, *key, i, &mut plugins)?;
+                    let effect = build_effect(stage, *key, i, &mut controls)?;
                     latencies.push(effect.latency_frames());
                     effect.observe()
                 } else {
                     latencies.push(rack.latencies[i]);
-                    if let Some(control) = rack.plugins.get(&i) {
-                        let before = rack.effects.stages[i].0.clap.as_ref().expect("live CLAP stage");
-                        let values = parameter_changes(control.info(), before, stage.clap.as_ref().expect("matched CLAP stage"))?;
-                        if !values.is_empty() {
-                            parameters.push(ParameterEdit { control: control.clone(), values });
+                    if let Some(control) = rack.controls.get(&i) {
+                        let before = &rack.effects.stages[i].0;
+                        match control {
+                            StageControl::Clap(c) => {
+                                let values = parameter_changes(
+                                    c.info(),
+                                    before.clap.as_ref().expect("live CLAP stage"),
+                                    stage.clap.as_ref().expect("matched CLAP stage"),
+                                )?;
+                                if !values.is_empty() {
+                                    parameters.push(ParameterEdit::Clap(c.clone(), values));
+                                }
+                            }
+                            StageControl::Voice(c) => {
+                                let axes = stage.creative_axes();
+                                if !stage.valid_axes(axes) {
+                                    return Err(format!("{} parameters are outside their range.", stage.title()));
+                                }
+                                if axes != before.creative_axes() {
+                                    parameters.push(ParameterEdit::Voice(c.clone(), axes));
+                                }
+                            }
                         }
-                        plugins.insert(i, control.clone());
+                        controls.insert(i, control.clone());
                     }
                     // Compiling the new sends needs the same adapter boundaries and delays as the processors we will retain.
                     let slot = if stage.kind.uses_voice_adapter() {
                         llcable_effects::retained_voice_with_latency(*key, rack.latencies[i])
                     } else if let Some(key) = *key {
                         Effect::Duck { key, settings: Ducking { attenuation_db: 0.0, ..Ducking::default() } }
+                    } else if matches!(stage.kind, Kind::VoiceColour | Kind::Scream) {
+                        Effect::Custom(Box::new(RetainedPacket(rack.latencies[i])))
                     } else {
                         Effect::Gain(1.0)
                     };
@@ -590,7 +671,7 @@ impl PlannedBus {
             }
         } else {
             for (i, ((stage, key), label)) in self.effects.stages.iter().zip(self.labels).enumerate() {
-                let effect = build_effect(stage, *key, i, &mut plugins)?;
+                let effect = build_effect(stage, *key, i, &mut controls)?;
                 latencies.push(effect.latency_frames());
                 let (effect, meter) = effect.observe();
                 effects.push(effect);
@@ -605,7 +686,7 @@ impl PlannedBus {
             effects: self.effects,
             meters: start..channels.meters.len(),
             latencies,
-            plugins,
+            controls,
             width,
         });
         Ok(Bus { sends: self.sends, effects })
@@ -851,7 +932,8 @@ mod tests {
     fn retained_clap_edits_use_installed_defaults_and_keep_the_rack() {
         let parameter =
             |id, default| llcable_effects::Parameter { id, name: format!("parameter {id}"), min: -24., max: 24., default, stepped: false };
-        let info = EffectInfo { id: "eq".into(), name: "Test EQ".into(), params: vec![parameter(2, 3.), parameter(7, -4.)] };
+        let info =
+            EffectInfo { id: "eq".into(), name: "Test EQ".into(), latency_frames: 0, params: vec![parameter(2, 3.), parameter(7, -4.)] };
         let before = Plugin { path: PathBuf::from("eq.clap"), info: info.clone(), params: [(2, -12.)].into() };
         let mut next = before.clone();
         next.info.params[0].default = 7.; // A saved descriptor can differ from the installed binary.
@@ -1314,7 +1396,7 @@ mod tests {
     fn saved_route_round_trips_and_retains_missing_sources_until_reconnected() {
         let mut a = Settings::default();
         a.toggle("play:speaker", "mic");
-        a.source_effects.insert("mic".into(), vec![gain(3)]);
+        a.source_effects.insert("mic".into(), vec![gain(3), Stage { axes: Some([-0.35, 0.62]), ..Stage::new(Kind::VoiceColour) }]);
         let file = std::env::temp_dir().join(format!("llcable-mixer-patch-{}.json", std::process::id()));
         save(&file, &a).unwrap();
         a.roomy = true;

@@ -8,7 +8,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 BINS = ("llcable-mixer", "llcable-broker", "llcable-status", "noise-filter", "noise-filter-cli", "nf-fx-host", "acx-ll-cable", "nf-vmic-test")
-PACKAGES = ("nf-app", "llcable-mixer", "llcable-control", "llcable-sdk", "nf-fx", "nf-vmic")
+PACKAGES = ("nf-app", "llcable-mixer", "llcable-control", "llcable-sdk", "nf-fx", "nf-vmic", "llcable-clap")
+EFFECTS = {"gain": "Gain", "llcable_eq": "LLCable EQ", "voice_colour": "Voice Colour", "scream": "Scream"}
 SETUP_SCRIPTS = ("common", "PackageIdentity", "Cable", "Install-Driver", "Uninstall-Driver", "Update-DefaultAudio", "Set-DefaultAudio",
                  "Get-DriverStatus", "Get-EndpointFormat", "Update-CableAppearance")
 
@@ -65,7 +66,8 @@ def main():
     with ZipFile(args.output, "w", compression=ZIP_DEFLATED, strict_timestamps=False) as archive:
         for name in BINS:
             archive.write(args.release_dir / f"{name}.exe", f"bin/{name}.exe")
-        archive.write(args.release_dir / "examples/gain.dll", "effects/Gain.clap")
+        for library, name in EFFECTS.items():
+            archive.write(args.release_dir / f"examples/{library}.dll", f"effects/{name}.clap")
         for name in ("AudioCodec.inf", "AudioCodec.sys", "audiocodec.cat"):
             path = "driver/out/Release/AudioCodec/" + name
             archive.write(ROOT / path, path)

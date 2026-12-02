@@ -1,88 +1,10 @@
-//! A packet-size independent stereo three-band EQ. Coefficients follow the [Audio EQ Cookbook](https://www.w3.org/TR/audio-eq-cookbook/).
-use std::f64::consts::{SQRT_2, TAU};
-
+//! Routing adapter for the same stereo EQ exported to CLAP hosts.
 use llcable_routing::{Effect, Input, PacketEffect};
+pub use llcable_voice_dsp::eq::EqSettings;
+use llcable_voice_dsp::eq::StereoEq;
 use nf_core::SAMPLE_RATE;
 
-/// Band gains in dB, inclusive range -18 to +18. The default is flat. Each band at 0 dB is bypassed.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct EqSettings {
-    /// 180 Hz low shelf, shelf slope 1.
-    pub low_db: f32,
-    /// 1 kHz peaking band, Q = 1.
-    pub mid_db: f32,
-    /// 5 kHz high shelf, shelf slope 1.
-    pub high_db: f32,
-}
-
-enum Shape {
-    LowShelf,
-    Peak,
-    HighShelf,
-}
-
-struct Biquad {
-    b: [f64; 3],
-    a: [f64; 2],
-    z1: [f64; 2],
-    z2: [f64; 2],
-}
-
-impl Biquad {
-    fn new(shape: Shape, hz: f64, db: f32) -> Self {
-        let gain = 10_f64.powf(f64::from(db) / 40.);
-        let (sin, cos) = (TAU * hz / f64::from(SAMPLE_RATE)).sin_cos();
-        let sum = gain + 1.;
-        let diff = gain - 1.;
-        let shelf_width = SQRT_2 * gain.sqrt() * sin;
-        let (num, den) = match shape {
-            Shape::Peak => {
-                let alpha = sin / 2.;
-                ([1. + alpha * gain, -2. * cos, 1. - alpha * gain], [1. + alpha / gain, -2. * cos, 1. - alpha / gain])
-            }
-            Shape::LowShelf => {
-                ([gain * (sum - diff * cos + shelf_width), 2. * gain * (diff - sum * cos), gain * (sum - diff * cos - shelf_width)], [
-                    sum + diff * cos + shelf_width,
-                    -2. * (diff + sum * cos),
-                    sum + diff * cos - shelf_width,
-                ])
-            }
-            Shape::HighShelf => {
-                ([gain * (sum + diff * cos + shelf_width), -2. * gain * (diff + sum * cos), gain * (sum + diff * cos - shelf_width)], [
-                    sum - diff * cos + shelf_width,
-                    2. * (diff - sum * cos),
-                    sum - diff * cos - shelf_width,
-                ])
-            }
-        };
-        Self { b: num.map(|v| v / den[0]), a: [den[1] / den[0], den[2] / den[0]], z1: [0.; 2], z2: [0.; 2] }
-    }
-
-    fn process(&mut self, packet: &mut [[f32; 2]]) {
-        let [b0, b1, b2] = self.b;
-        let [a1, a2] = self.a;
-        for frame in packet {
-            for (c, sample) in frame.iter_mut().enumerate() {
-                let x = f64::from(*sample);
-                let y = b0 * x + self.z1[c];
-                self.z1[c] = b1 * x - a1 * y + self.z2[c];
-                self.z2[c] = b2 * x - a2 * y;
-                *sample = y as f32;
-            }
-        }
-        // Clear inaudible tails before they enter denormal arithmetic in sustained digital silence.
-        for c in 0..2 {
-            if self.z1[c].abs().max(self.z2[c].abs()) < 1e-30 {
-                self.z1[c] = 0.;
-                self.z2[c] = 0.;
-            }
-        }
-    }
-}
-
-struct Equalizer {
-    bands: Vec<Biquad>,
-}
+struct Equalizer(StereoEq);
 
 impl PacketEffect for Equalizer {
     fn latency_frames(&self, stage: usize) -> Option<usize> {
@@ -97,30 +19,21 @@ impl PacketEffect for Equalizer {
         Some(SAMPLE_RATE)
     }
     fn process(&mut self, stereo: &mut [[f32; 2]], _: Option<Input<'_>>) {
-        for band in &mut self.bands {
-            band.process(stereo);
-        }
+        self.0.process_stereo(stereo);
     }
 }
 
 /// Native stereo EQ with independent channel histories and no lookahead or packet buffering. Its output retains floating-point headroom.
 pub fn equalizer(settings: EqSettings) -> Result<Effect, String> {
-    let config =
-        [(Shape::LowShelf, 180., settings.low_db), (Shape::Peak, 1000., settings.mid_db), (Shape::HighShelf, 5000., settings.high_db)];
-    let mut bands = Vec::new();
-    for (shape, hz, gain) in config {
-        if !(-18.0..=18.0).contains(&gain) {
-            return Err(format!("The {hz} Hz EQ gain must be between -18 and +18 dB."));
-        }
-        if gain != 0. {
-            bands.push(Biquad::new(shape, hz, gain));
-        }
-    }
-    Ok(Effect::Custom(Box::new(Equalizer { bands })))
+    let mut eq = StereoEq::new(f64::from(SAMPLE_RATE));
+    eq.set(settings)?;
+    Ok(Effect::Custom(Box::new(Equalizer(eq))))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::TAU;
+
     use super::*;
 
     fn eq(settings: EqSettings) -> Box<dyn PacketEffect> {

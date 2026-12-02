@@ -125,7 +125,7 @@ impl Stage for ExternalStage {
     }
 
     fn latency(&self) -> u32 {
-        (self.client.depth() * nf_core::BLOCK) as u32
+        self.client.latency_frames()
     }
 
     fn process(&mut self, io: ProcessIo<'_>) {

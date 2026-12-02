@@ -24,6 +24,9 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 mod eq;
 pub use eq::{EqSettings, equalizer};
 
+mod creative;
+pub use creative::{CREATIVE_VOICE_DELAY_FRAMES, CreativeControl, CreativeVoice, creative_voice_controlled};
+
 #[cfg(feature = "clap")]
 mod clap;
 #[cfg(feature = "clap")]

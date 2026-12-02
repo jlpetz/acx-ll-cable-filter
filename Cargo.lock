@@ -81,6 +81,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "clack-common"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca905d78f46117492bce49e64a765f8b3f5c71794486a1369242721860e2640"
+dependencies = [
+ "bitflags",
+ "clap-sys 0.5.0",
+]
+
+[[package]]
+name = "clack-extensions"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "733d43b7ebd76a65931e8de2aa077200add4902514f4bda941c99326c14937dd"
+dependencies = [
+ "bitflags",
+ "clack-common",
+ "clack-plugin",
+ "clap-sys 0.5.0",
+]
+
+[[package]]
+name = "clack-plugin"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d36954ed91d485b42f8329b12618e6ec398cc806a8e1f5ae8a50ccaba1d9b94f"
+dependencies = [
+ "clack-common",
+ "clap-sys 0.5.0",
+]
+
+[[package]]
+name = "clap-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a76abbdb2907f6fd97fb6bc0b7be96b77d328f2dd9669d1075cc03369ed22154"
+
+[[package]]
 name = "clap-sys"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -291,6 +329,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "llcable-clap"
+version = "0.1.0"
+dependencies = [
+ "clack-extensions",
+ "clack-plugin",
+ "llcable-voice-dsp",
+]
+
+[[package]]
 name = "llcable-control"
 version = "0.1.0"
 dependencies = [
@@ -305,6 +352,7 @@ name = "llcable-effects"
 version = "0.1.0"
 dependencies = [
  "llcable-routing",
+ "llcable-voice-dsp",
  "nf-core",
  "nf-fx",
  "nf-stages",
@@ -342,6 +390,10 @@ version = "0.1.0"
 dependencies = [
  "nf-vmic",
 ]
+
+[[package]]
+name = "llcable-voice-dsp"
+version = "0.1.0"
 
 [[package]]
 name = "llcable-wasapi"
@@ -472,8 +524,9 @@ dependencies = [
 name = "nf-fx"
 version = "0.1.0"
 dependencies = [
- "clap-sys",
+ "clap-sys 0.6.0",
  "libloading",
+ "nf-core",
  "serde",
  "serde_json",
  "windows-sys",

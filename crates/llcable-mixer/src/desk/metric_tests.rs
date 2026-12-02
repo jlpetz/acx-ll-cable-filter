@@ -240,6 +240,49 @@ fn dispatch(p: &mut Panel, id: NodeId, event: EventId, value: EventPayload) {
     p.dispatch_events().unwrap();
     p.dispatch_components(32).unwrap();
 }
+
+#[test]
+fn voice_colour_pad_commits_both_axes_once_per_gesture_and_clamps_at_the_edges() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use windows_reactor::{Callback, PointerEventInfo};
+
+    let edits = Rc::new(RefCell::new(Vec::new()));
+    let saved = edits.clone();
+    let mut panel = mount(super::colour_pad::view((0.0, 0.0), true, Callback::new(move |p| saved.borrow_mut().push(p))));
+    let hit = nodes(&panel)
+        .find(|&id| text_property(&panel, id, PropertyId::AutomationName).is_some_and(|name| name.starts_with("Voice Colour pad")))
+        .unwrap();
+    let pointer = |x, y| {
+        EventPayload::PointerEventInfo(PointerEventInfo {
+            x,
+            y,
+            capture_succeeded: true,
+            is_left_button_pressed: true,
+            ..Default::default()
+        })
+    };
+    let press = EventId::BorderPointerPressed;
+    let moved = EventId::BorderPointerMoved;
+    let release = EventId::BorderPointerReleased;
+    let lost = EventId::BorderPointerCaptureLost;
+    dispatch(&mut panel, hit, press, pointer(114., 57.));
+    dispatch(&mut panel, hit, moved, pointer(-5., 200.));
+    assert!(edits.borrow().is_empty());
+    dispatch(&mut panel, hit, release, pointer(-5., 200.));
+    dispatch(&mut panel, hit, lost, EventPayload::Unit);
+    assert_eq!(*edits.borrow(), [(-1.0, -1.0)]);
+    dispatch(&mut panel, hit, press, pointer(114., 57.));
+    dispatch(&mut panel, hit, moved, pointer(250., -15.));
+    dispatch(&mut panel, hit, lost, EventPayload::Unit);
+    dispatch(&mut panel, hit, release, pointer(250., -15.));
+    assert_eq!(*edits.borrow(), [(-1.0, -1.0), (1.0, 1.0)]);
+    dispatch(&mut panel, hit, press, pointer(114., 57.));
+    dispatch(&mut panel, hit, EventId::BorderPointerCanceled, EventPayload::Unit);
+    dispatch(&mut panel, hit, release, pointer(114., 57.));
+    assert_eq!(edits.borrow().len(), 2);
+}
 fn click(p: &mut Panel, label: &str) {
     wait(p, label, &|p| {
         button(p, label)

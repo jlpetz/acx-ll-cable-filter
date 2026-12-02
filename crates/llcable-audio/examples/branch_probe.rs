@@ -8,6 +8,7 @@
 //! `cable-out` runs the same measurement with standalone A's recording endpoint as the mixer's source.
 //! `tap` routes A In's driver tap to B while A Out carries an independent feed. `tap-mix` also checks two simultaneous
 //! shared players, separate stops/restarts, and a route opened while the playback device is idle.
+//! `tap-colour` inserts neutral native Voice Colour after the input witness and checks the complete delayed stereo sequence.
 //! All times are host packet receipts. The input witness is a separate monitoring bus. A and B each subscribe directly to the source.
 #[path = "branch_probe/continuity.rs"]
 mod continuity;
@@ -187,10 +188,10 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
     }
     let (selector, source_description) = match mode {
         "monitor" => (format!("wasapi-loopback:acx-ll-cable:{input}/speakers"), "In playback monitor"),
-        "tap" | "tap-mix" => (format!("loopback:acx-ll-cable:{input}/speakers"), "In render tap"),
+        "tap" | "tap-mix" | "tap-colour" => (format!("loopback:acx-ll-cable:{input}/speakers"), "In render tap"),
         _ => (format!("acx-ll-cable:{input}/microphone"), "Out"),
     };
-    let tap = matches!(mode, "tap" | "tap-mix");
+    let tap = matches!(mode, "tap" | "tap-mix" | "tap-colour");
     let engineering = nf_vmic::Device::open_path(&nf_vmic::protocol::control_path(&output))
         .ok()
         .and_then(|dev| dev.stats().ok().map(|s| (dev, s.underrun_events_logged)));
@@ -198,10 +199,14 @@ fn cable_route(source: &str, destination: &str, seconds: usize, period: &str, mo
     if engineering.is_some() {
         marks.trace_packets(seconds);
     }
+    let mut effects = vec![marks.witness()];
+    if mode == "tap-colour" {
+        effects.push(llcable_effects::creative_voice_controlled(llcable_effects::CreativeVoice::Colour, 0., 0.)?.0);
+    }
     let config = RouteConfig {
         align_inputs: vec![],
         inputs: vec![selector],
-        buses: vec![Bus { sends: vec![Send::unity(Tap::Input(0))], effects: vec![marks.witness()] }],
+        buses: vec![Bus { sends: vec![Send::unity(Tap::Input(0))], effects }],
         cables: vec![output],
         output_buses: vec![0],
         playback: vec![],
@@ -367,13 +372,13 @@ fn main() -> Result<(), String> {
         return probe(source, destination, duration(seconds)?, period);
     }
     if let [mode, source, destination, seconds, period] = args.as_slice()
-        && matches!(mode.as_str(), "monitor" | "cable-out" | "tap" | "tap-mix")
+        && matches!(mode.as_str(), "monitor" | "cable-out" | "tap" | "tap-mix" | "tap-colour")
     {
         return cable_route(source, destination, duration(seconds)?, period, mode);
     }
     let [mode, capture, player, a, b, seconds, extra @ ..] = args.as_slice() else {
         return Err(concat!(
-            "Usage: branch_probe monitor|cable-out|tap|tap-mix|tap-pair|tap-pair-coded <source> <destination> <seconds> default|min\n",
+            "Usage: branch_probe monitor|cable-out|tap|tap-mix|tap-colour|tap-pair|tap-pair-coded <source> <destination> <seconds> default|min\n",
             "or branch_probe dry|rnnoise|switch|continuity|destinations <source capture ID> <source playback ID> <A label> ",
             "<B label> <seconds> [continuity: setup executable | destinations: external playback ID and paired capture ID]",
         )

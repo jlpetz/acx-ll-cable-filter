@@ -44,11 +44,15 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly-2026-11-15 --profile minimal
-      - name: Build the apps, helpers and gain plug-in
+      - name: Build the apps and helpers
+        run: cargo build --locked --release --bins -p nf-app -p llcable-mixer -p llcable-control -p llcable-sdk -p nf-fx -p nf-vmic
+      - name: Build the standalone CLAP effects for baseline x64 hosts
+        env:
+          CARGO_ENCODED_RUSTFLAGS: -Ctarget-cpu=x86-64
         run: |
-          cargo build --locked --release --bins -p nf-app -p llcable-mixer -p llcable-control -p llcable-sdk -p nf-fx -p nf-vmic
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release -p nf-fx --example gain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -p llcable-clap --examples
       - name: Check the CPU startup path in the release executables
         run: |
           foreach ($bin in 'noise-filter','noise-filter-cli','llcable-mixer') {
@@ -100,6 +104,17 @@ jobs:
           if ((Get-Item -LiteralPath $tool).FullName -ne $expected) { throw 'Setup did not resolve the bundled executable.' }
           & $tool --help
           if ($LASTEXITCODE -ne 0) { throw "The bundled cable setup tool failed to start ($LASTEXITCODE)." }
+      - name: Process audio with the extracted CLAP effects and isolated worker
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'tester-bundle'
+          # The restricted helper runs as the runner user with its Administrators SID disabled.
+          $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $bundle /grant "*${userSid}:(OI)(CI)RX" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not grant the effect worker read access to the extracted files.' }
+          $env:NF_FX_TEST_EFFECTS = Join-Path $bundle 'effects'
+          $env:NF_FX_TEST_PLUGIN = Join-Path $bundle 'effects/Gain.clap'
+          $env:NF_FX_TEST_HOST = Join-Path $bundle 'bin/nf-fx-host.exe'
+          cargo test --locked -p nf-fx --lib isolated_ -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llcable-windows-x64-test

@@ -14,14 +14,43 @@ To try the independent gain plugin from a checkout, run `cargo build --release -
 `target/release/examples/gain.dll` to `Gain.clap` (use the configured Cargo target directory). The plugin uses the
 public CLAP ABI. Its gain ranges from 0 to 2, with 1 at unity.
 
-The external host accepts one mono or stereo main port in each direction, at 48 kHz, with zero plugin-reported latency.
+The tester build also contains **LLCable EQ**, **Voice Colour** and **Scream**. EQ shares the mixer's three-band filter implementation.
+Voice Colour has two independent axes, pitch (±6 semitones) and dark to bright. Scream pairs a deeper pitch with adjustable rasp.
+The voice processors declare 12 ms nominal latency and preserve digital silence. Each export processes stereo with independent channel
+histories in stereo hosts. The mixer's native **Stereo EQ**, **Voice Colour** and **Scream** entries use the same DSP at the incoming
+stereo packet size. Loading a `.clap` file uses the isolated mono voice adapter. Build the three exports with
+`cargo build --release -p llcable-clap --examples`. The release workflow sets `CARGO_ENCODED_RUSTFLAGS=-Ctarget-cpu=x86-64` for these
+files so an external DAW can load them on a baseline x64 CPU.
+The tester packaging step renames `llcable_eq.dll`, `voice_colour.dll` and `scream.dll` to their display names with a `.clap` extension.
+
+The external host accepts one mono or stereo main port in each direction at 48 kHz. It queries the activated plugin's
+fixed latency and adds it to the reported chain delay. The delayed-dry fallback keeps sample time through bypass or a missed deadline.
+The host accepts up to 48,000 frames of declared latency to bound each instance's preallocated dry history.
 It sends each 480-frame block to a restricted worker process. A mic delivering one block at a time adds 10 ms of worker delay,
 including during bypass. Shared mics whose delivery is unknown start at two blocks. A longer mic period raises the depth as
 needed up to four blocks. The depth stays fixed for the run. For offline reproduction or a known input, `effect.worker_blocks`
 can specify 1–4 blocks explicitly. An ordinary offline WAV render defaults to one block.
 When the processed block misses its deadline, the app plays the dry audio from the same instant. Removing the effect
 removes the host delay. The legacy app hosts one external effect. The v2 mixer's ordered racks can host multiple
-instances. Exporting our built-in stages remains open.
+instances. AEC and denoiser exports remain open.
+
+### EQ and creative voice validation
+
+The four portable Windows x64 files passed all applicable functional checks in CLAP validator 0.4.1. Its 176 results included
+125 passes, 48 skipped checks for optional features and three warnings from its denormal timing test. Timing the same exports on
+precomputed normal and subnormal inputs showed no slowdown in their processing callbacks on the dev box.
+[CLAP validator 0.4.1](https://github.com/free-audio/clap-validator/releases/tag/0.4.1)
+
+At 48 kHz, with 128-frame stereo speech packets, native Voice Colour took 14–17 µs at p99 across two active settings, and Scream
+took 16 µs at p99. There were 5,616 packets per setting and the packet deadline was 2,667 µs. These are offline dev-box DSP timings.
+The routing test split stereo input into dry and neutral Voice Colour branches, then mixed them with automatic alignment.
+The dry-only destination stayed immediate and the mix was exactly twice the original waveform after 576 frames.
+Pitch changes intentionally alter the waveform, so individual transients can move around the declared window center.
+
+On the installed dev-box cables at 128 frames, a dry A In → B Out route and the same route with centered Voice Colour each
+delivered all 240,000 stereo frames in order, bit-exact. A Out carried a separate feed throughout. Both runs had zero
+active underruns and one 128-frame silence packet at attachment, before playback. Across 238 markers per run, median
+playback submission to recorder arrival was 15.40 ms dry and 28.28 ms with Voice Colour.
 
 ### Processing controls and reusable chains
 
@@ -77,9 +106,9 @@ With A and B idle, run
 - **Our stages:**
   - Run in-process through a Rust interface that mirrors CLAP's model (activate with rate and block
     size, process with ports, latency, params, state), so there's no FFI on the hot path.
-  - A thin wrapper (clack-plugin, or nih-plug's ISC CLAP export) can also export them as `.clap`
-    files. `clap-wrapper` then makes VST3s, so other hosts (Bitwig, REAPER, and OBS once its VST3
-    host lands) can use our AEC and noise filter.
+  - The standalone `.clap` exports share the native Rust DSP. The mixer supports CLAP as its sole external effect format.
+    Users with a VST3-only effect need a CLAP build from its developer or a separately compatible third-party bridge.
+    For authors, `clap-wrapper` can package a CLAP for a VST3 host. [clap-wrapper](https://github.com/free-audio/clap-wrapper)
   - In those hosts, routing the speaker reference to the AEC's sidechain is the user's job.
 - **Users can swap stages:** a third-party CLAP denoiser can replace ours.
 - **What doesn't change:** clock-drift handling, reference alignment and the 10 ms block size are
@@ -140,6 +169,10 @@ trigger is the mic alone: the reference is live while the far end plays and AEC3
 so neither the stages' outputs nor CLAP's tail extension can say when. Open: the tail to wait (the matrix's times to 24-bit
 zero above), and whether the cut from -75 dBFS is faded.
 
+For v2, the proposal is an opt-in setting on the processed mic branch before summing. A digitally muted mic would leave
+music and other live sources in the destination audible. A quiet room still contains nonzero samples. The trigger would never
+threshold those samples. The mixer's manual destination mute already silences the whole mix when the user chooses it.
+
 ## Effects details (CLAP chosen by the owner, 2026-10-26)
 - **Models (our proposal, part of #17, awaiting the owner):** our own declarative model-pack spec (#3).
 - **Effects:** don't invent a binary plugin ABI. No plugins would exist for it on day one, and CLAP
@@ -167,8 +200,7 @@ zero above), and whether the cut from -75 dBFS is faded.
   - The SDK has been MIT since 3.8.0 (2025-10-20); latest 3.8.1.
   - The Rust `vst3` crate 0.3.0 (MIT/Apache) is raw unsafe COM bindings, so we'd write the host
     layer. `vst3-sys` is still GPLv3, and so is nih-plug's VST3 export.
-  - The Windows voice-changer and free-effect catalogue is mostly VST3, so it may matter sooner than
-    "later" (unquantified).
+  - The mixer supports third-party effects in CLAP format. A VST3-only binary needs a separate bridge or an author-provided CLAP build.
 - **VST2:** not distributable without a pre-October-2018 Steinberg agreement. No.
 
 ## Isolation
@@ -253,9 +285,9 @@ The decisions in this section are ours, within the owner's 2026-11-02 decision, 
 1. Freeze the namespace (reverse-DNS) and the ids before anything is published. Recheck the CLAP facts the code
    cites (the param flag bits, `IS_ENUM` requiring `IS_STEPPED`, the standard feature tags, the gain-adjustment
    draft) against the headers then.
-2. The `.clap` export of our stages (clack-plugin, or nih-plug's ISC export), adapting the deviations above.
+2. Extend the first `clack-plugin` exports to the noise and AEC stages. The AEC needs a second reference input and the denoiser
+   needs its latency and speech-probability behaviour mapped for external hosts.
 3. Expand the `clap-sys` host beyond its generic parameter editor when effects require native editors, state chunks or
    additional host extensions. The worker already supplies the CLAP thread-check extension.
-4. VST3 hosting later.
-5. The exact-mute end stage ("Exact mute" above; the owner's, for later), the studio case's output guarantee (ours, the
+4. The exact-mute end stage ("Exact mute" above; the owner's, for later), the studio case's output guarantee (ours, the
    owner's to confirm).

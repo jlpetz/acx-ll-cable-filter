@@ -26,6 +26,8 @@ Each send can use the original source, the signal after a particular stage, or t
 
 Source, send and destination racks accept ordered stages. AEC uses a selected reference, ducking lowers one signal in response to another, and a gate can close a branch independently of the denoiser. The stereo EQ has separate low, mid and high gains and works at the incoming packet size. RNNoise, Sonora suppression and the isolated CLAP voice host operate in mono on their own branches. An untouched stereo send preserves left and right.
 
+Add **Voice Colour** to a mic send to move between lower/higher pitch and darker/brighter tone. **Scream** gives a separate send a low, raspy horror voice. A dry send from the same mic can stay untouched. The tester bundle includes both voice effects, **LLCable EQ** and **Gain** as standalone Windows x64 CLAP files under `effects`.
+
 Pick **Automatic gain (Sonora AGC2)** in **Add effect** to level speech on one branch. It works with echo cancellation and denoising switched off. For a noisy microphone, put a denoiser or gate ahead of automatic gain so the gain stage receives a quieter background.
 
 **Align effect delays** defaults to **Automatic**. If a destination mixes your mic with a denoised copy of that same mic, the mixer delays the dry copy just enough for the two to arrive together. A music input in that mix and a separate dry mic output keep their own timing. **Off** keeps every send at its earliest arrival. **On** also aligns independent inputs using their known effect delays. Sends that Automatic adjusts show the added delay in frames and milliseconds.
@@ -70,7 +72,7 @@ cargo build --release --target-dir target/v3
 .\target\v3\release\llcable-mixer.exe
 ```
 
-For cable setup on a development machine, see the [driver guide](driver/README.md#building-and-installing-an-elevated-windows-powershell). To try the bundled example gain effect or a compatible third-party plugin, see [Running an external effect](doc/todo/17-post-effects.md#running-an-external-effect).
+For cable setup on a development machine, see the [driver guide](driver/README.md#building-and-installing-an-elevated-windows-powershell). For the bundled CLAP effects or a compatible third-party plugin, see [Running an external effect](doc/todo/17-post-effects.md#running-an-external-effect).
 
 ## Embed in another app
 

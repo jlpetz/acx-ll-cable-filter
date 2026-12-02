@@ -1,0 +1,25 @@
+[package]
+name = "llcable-clap"
+description = "LLCable EQ and voice effects exported as standalone CLAP plug-ins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+llcable-voice-dsp = { path = "../llcable-voice-dsp" }
+clack-plugin = "=0.2.0"
+clack-extensions = { version = "=0.2.0", features = ["clack-plugin", "audio-ports", "latency", "params", "state"] }
+
+[[example]]
+name = "llcable_eq"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "voice_colour"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "scream"
+crate-type = ["cdylib"]
