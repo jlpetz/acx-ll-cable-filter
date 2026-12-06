@@ -99,7 +99,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - **Requirement:** every audio thread (capture, DSP, render, inference worker) registers with MMCSS "Pro Audio" (`AvSetMmThreadCharacteristicsW`). MMCSS gives it priority 23-26 (High category; `SystemResponsiveness` keeps 20% for others) and tags it Deadline QoS. Without the tag, a minimised or occluded window puts the process at Low QoS. MMCSS priority also weighs foreground state, so check dropouts with the window minimised in phase 1.
 - Threads are joined by SPSC rings; no allocation or locks on audio threads; device-change rebuilds on a control thread.
 - The output target (one period + one block + margin) now starts at 14 ms with the exclusive output and walks down with the adaptive target (6.8 ms on the cables, #13).
-**Next**: after the next Reactor release, check for dropouts with the window minimised and run the soak (owner, 2026-11-29). Real-hardware delivery is in TODO 21.
+**Next**: run the minimised-window audio soak on Reactor 0.101 (TODO 25). Real-hardware delivery is in TODO 21.
 **Detail**: `doc/todo/8-audio-io.md`
 
 ---
@@ -141,7 +141,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ### 12. [dsp] Input level meter
 **Priority**: Medium (phase 1) | **Status**: the settings window and CLI show input and output peak/RMS. The window has a resettable input clip indicator, gain reduction, speech probability and a meter toggle.
 - The window reads live levels at about 20 Hz with meters enabled. Closing it stops the current engine.
-**Next**: check the clip indication on a real microphone. The owner deferred automatic meter pausing while minimised until after the next Reactor release, alongside TODO 8.
+**Next**: check meter pausing and resuming on Reactor 0.101 (TODO 25) alongside TODO 8. Check the clip indication on a real microphone.
 **Detail**: `doc/todo/11-floor-gate-meter.md`
 
 ---
@@ -176,7 +176,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - The window selects the mic, echo reference and output route. It controls AEC, the noise model, gate position and one CLAP effect, shows meters and latency, and saves named processing presets independently of the route.
 - Settings survive close and reopen. Minimise keeps the process alive. Closing stops the engine. The tray and background engine are TODO 16.
 - V2 has passive cable diagnostics, an on-demand Windows capture effects check, output-centric mixing, shared/source/send/output effects, routing presets and live wiring. The design previews remain available separately.
-**Next**: trial the mixer on physical Windows 11 and with a standard user. Compare the effects Windows reports for Standard and Communications on both cable outputs. The quality Lab page remains open.
+**Next**: TODO 25 covers the Reactor upgrade and Simple/Advanced proposal. The physical Windows 11 and standard-user trial follows. Compare the effects Windows reports for Standard and Communications on both cable outputs. The quality Lab page remains open.
 **Detail**: `doc/todo/15-gui-tray.md`
 
 ---
@@ -269,3 +269,12 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - **Align effect delays** defaults to **Automatic**. Copies of the same signal align where they meet. Independent dry outputs keep their original timing. Each mix can override this with **Off** or **On**.
 **Next**: validate sustained multi-device clock behavior on physical hardware. Surround and arbitrary channel mapping remain later work.
 **Detail**: `doc/todo/24-routing-graph.md`
+
+---
+
+### 25. [gui] Move to Reactor 0.101 and assess one Simple/Advanced app
+**Priority**: High before the Windows 11 trial | **Status**: migration assessed on 2026-12-07. The shipping GUIs use 0.100.0. An isolated compile trial identified the changed control, task and test APIs in both apps.
+
+**Next**: proposed order is to port the two current GUIs, preserve their interaction coverage, and check minimised audio and meter behaviour on the dev box. Resume the Windows 11 tester ZIP and installer plan. Build Simple mode over the mixer's running session once the legacy feature and preset differences are covered.
+
+**Detail**: `doc/todo/25-reactor-upgrade.md`
