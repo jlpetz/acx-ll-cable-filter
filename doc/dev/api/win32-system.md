@@ -1,4 +1,4 @@
-# windows 0.62.2: Win32 system APIs for noise-filter
+# Win32 system APIs for noise-filter
 
 MMCSS, QPC, working set, large pages and locked memory, token privileges, the LSA grant, the elevated
 child, thread priority and naming, FTZ/DAZ, and what to take from TMR.
@@ -15,11 +15,11 @@ Path prefixes (registry root `R` = `C:\Users\Administrator\.cargo\registry\src\i
 - `stdarch/`, `std/` = `C:\Users\Administrator\.rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\{stdarch\crates\core_arch\src,std\src}\` (rustc 1.101.0-nightly 1a2c4797e 2026-10-21)
 - `TMR/` = `C:\Users\Administrator\Downloads\TMR\TMR-APP\`, `NF/` = `C:\Users\Administrator\Downloads\noise-filter\`
 
-**Versions.** `Cargo.lock` resolves `windows` 0.62.2 (`NF/Cargo.lock:636-637`), the same version
-wasapi 0.26.0 uses (`R\wasapi-0.26.0\Cargo.toml:124-125`), so `HANDLE`, `HRESULT` and the rest are the
-same types in both. windows-reactor 0.100.0 depends on windows-core **0.100.0**
-(`R\windows-reactor-0.100.0\Cargo.toml:56-57`), which is a different crate. Its `HSTRING`, `Error`
-and `HRESULT` can't be mixed with `windows::core::*` from 0.62.2.
+**Versions.** The paths and line numbers below describe the original `windows` 0.62.2 audit.
+The workspace now uses `windows` 0.101 for general Win32 calls. WASAPI 0.28 returns COM interfaces from
+`windows` 0.62.2. Code calling those interfaces imports their matching bindings as `wasapi_windows`.
+`llcable_wasapi::event_handle` borrows a WASAPI event's raw handle for a Win32 wait. Reactor 0.100 has
+its own `windows-core` types. Keep each binding generation's COM interfaces and error types together.
 
 ---
 

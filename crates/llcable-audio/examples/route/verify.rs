@@ -62,10 +62,10 @@ pub(super) fn run(playback: &str, outputs: &[(String, f32)], seconds: u64) -> Re
     if device.get_direction() != Direction::Render {
         return Err("--verify-playback needs the virtual source's playback endpoint ID.".into());
     }
-    let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
+    let format = WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None);
     let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
     client
-        .initialize_client(&format, &Direction::Render, &StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 500_000 })
+        .initialize_client(&format, Direction::Render, StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 500_000 }, None)
         .map_err(|e| e.to_string())?;
     let render = client.get_audiorenderclient().map_err(|e| e.to_string())?;
     let mut bytes = vec![0; 8 * client.get_buffer_size().map_err(|e| e.to_string())? as usize];
@@ -78,7 +78,7 @@ pub(super) fn run(playback: &str, outputs: &[(String, f32)], seconds: u64) -> Re
             frame[4..].copy_from_slice(&r.to_le_bytes());
             cursor += 1;
         }
-        render.write_to_device(count, &bytes[..count * 8], None).map_err(|e| e.to_string())
+        render.write_to_device(&bytes[..count * 8], None).map_err(|e| e.to_string())
     };
     let mut readers = Vec::new();
     for (id, _) in outputs {

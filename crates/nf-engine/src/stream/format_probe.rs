@@ -15,7 +15,7 @@ use crate::sched::{Com, Mmcss, MmcssPriority};
 fn open_peer(device: &Device, pcm: &WaveFormat, direction: Direction) -> (AudioClient, usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match init_exclusive(device, pcm, &direction, 100_000) {
+        match init_exclusive(device, pcm, direction, 100_000) {
             Err(hr::AUDCLNT_E_DEVICE_IN_USE) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             other => return other.unwrap_or_else(|hr| panic!("hold PCM {direction:?}: HRESULT 0x{hr:08X}")),
         }
@@ -36,7 +36,7 @@ fn app_negotiates_pcm_with_an_exclusive_peer() {
     let mic = endpoint(EndpointKind::Microphone);
     let speakers = endpoint(EndpointKind::Speakers);
     let other_mic = endpoint(EndpointKind::CallMicrophone);
-    let pcm = WaveFormat::new(32, 24, &SampleType::Int, SAMPLE_RATE as usize, 2, Some(3));
+    let pcm = WaveFormat::new(32, 24, SampleType::Int, SAMPLE_RATE as usize, 2, Some(3));
     let kind = ExclusiveFormat::I24In32;
     {
         let (held, frames) = open_peer(&mic, &pcm, Direction::Capture);
@@ -78,7 +78,7 @@ fn app_negotiates_pcm_with_an_exclusive_peer() {
     let codes = [2_097_153i32, -4_194_305];
     let pattern = codes.map(|s| (s << 8).to_le_bytes()).as_flattened().repeat(frames);
     let expected = codes.map(|s| s as f32 / 8_388_608.);
-    player.write_to_device(frames, &pattern, None).unwrap();
+    player.write_to_device(&pattern, None).unwrap();
     held_render.start_stream().unwrap();
     let opts = MicOptions { low_latency: true, raw: false, exclusive: true, exclusive_floor: 480 };
     let (capture, warning) = CaptureStream::open_mic(&mic, opts).expect("app opens the recording end");
@@ -90,7 +90,7 @@ fn app_negotiates_pcm_with_an_exclusive_peer() {
     let mut stereo = llcable_wasapi::Capture::open(&other_mic.get_id().unwrap()).expect("v2 opens the other recording output");
     assert!(stereo.info().exclusive);
     let mut packet = vec![[0.; 2]; stereo.capacity()];
-    let events = [event.as_handle(), stereo.event()];
+    let events = [llcable_wasapi::event_handle(&event), stereo.event()];
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut exact = 0;
     let priority = Mmcss::enter(MmcssPriority::Critical);
@@ -99,7 +99,7 @@ fn app_negotiates_pcm_with_an_exclusive_peer() {
         // SAFETY: both streams and their event handles stay alive throughout the wait.
         let wake = unsafe { WaitForMultipleObjects(&events, false, 100) };
         if wake == WAIT_OBJECT_0 {
-            player.write_to_device(frames, &pattern, None).unwrap();
+            player.write_to_device(&pattern, None).unwrap();
         } else if wake.0 == WAIT_OBJECT_0.0 + 1
             && let Some(p) = stereo.read(&mut packet).unwrap()
         {

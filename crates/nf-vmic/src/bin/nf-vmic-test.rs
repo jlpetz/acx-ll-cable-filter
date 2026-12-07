@@ -74,14 +74,16 @@ use wasapi::{
     AudioClient, AudioClientProperties, DeviceEnumerator, Direction, Handle, SampleType, StreamCategory, StreamMode, StreamOption,
     TimingMode, WasapiError, WaveFormat, calculate_period_100ns,
 };
-use windows::Win32::Foundation::{E_FAIL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, FALSE, HANDLE, TRUE};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{
+use wasapi_windows::Win32::Foundation::E_FAIL;
+use wasapi_windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use wasapi_windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
     ENDPOINT_HARDWARE_SUPPORT_VOLUME, IAudioCaptureClient, IAudioRenderClient, WAVEFORMATEX,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
+use wasapi_windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
+use wasapi_windows::core::HRESULT;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, FALSE, HANDLE, TRUE};
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -92,7 +94,7 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
     SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
-use windows::core::{BOOL, HRESULT, Owned, PCWSTR, w};
+use windows::core::{BOOL, Owned, PCWSTR, w};
 
 /// How long verify waits, once its stream runs, for the driver to report a capture stream reading the ring.
 const READING_WAIT: Duration = Duration::from_secs(2);
@@ -786,8 +788,8 @@ impl Format {
     fn wave(self) -> WaveFormat {
         let rate = protocol::SAMPLE_RATE as usize;
         match self {
-            Self::Float => WaveFormat::new(32, 32, &SampleType::Float, rate, 2, None),
-            Self::Pcm24 => WaveFormat::new(32, 24, &SampleType::Int, rate, 2, None),
+            Self::Float => WaveFormat::new(32, 32, SampleType::Float, rate, 2, None),
+            Self::Pcm24 => WaveFormat::new(32, 24, SampleType::Int, rate, 2, None),
         }
     }
 
@@ -853,14 +855,14 @@ fn qpc_frequency() -> u64 {
 /// HRESULTs by name: the ones WASAPI's calls return, and HRESULT_FROM_WIN32 and HRESULT_FROM_NT of the errors a driver's
 /// refusal is likely to surface as.
 mod hresult {
-    use windows::Win32::Foundation::{
+    use wasapi_windows::Win32::Foundation::{
         E_ABORT, E_ACCESSDENIED, E_FAIL, E_HANDLE, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, E_UNEXPECTED,
         ERROR_BUSY, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_FUNCTION, ERROR_NO_SYSTEM_RESOURCES,
         ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, NTSTATUS, S_FALSE, S_OK, STATUS_DEVICE_BUSY, STATUS_DEVICE_REMOVED,
         STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_DEVICE_STATE, STATUS_INVALID_PARAMETER,
         STATUS_NOT_SUPPORTED, STATUS_UNSUCCESSFUL, WIN32_ERROR,
     };
-    use windows::Win32::Media::Audio::{
+    use wasapi_windows::Win32::Media::Audio::{
         AUDCLNT_E_ALREADY_INITIALIZED, AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL, AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_OPERATION_PENDING,
         AUDCLNT_E_BUFFER_SIZE_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_BUFFER_TOO_LARGE, AUDCLNT_E_CPUUSAGE_EXCEEDED,
         AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_ENGINE_FORMAT_LOCKED,
@@ -871,7 +873,7 @@ mod hresult {
         AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_E_THREAD_NOT_REGISTERED, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_E_WRONG_ENDPOINT_TYPE,
         AUDCLNT_S_BUFFER_EMPTY, AUDCLNT_S_POSITION_STALLED, AUDCLNT_S_THREAD_ALREADY_REGISTERED,
     };
-    use windows::core::HRESULT;
+    use wasapi_windows::core::HRESULT;
 
     #[rustfmt::skip]
     pub(super) const NAMES: [(HRESULT, &str); 50] = [
@@ -997,7 +999,7 @@ impl Refusal {
     }
 
     /// A refusal from a COM call made directly (not through the wasapi crate).
-    fn com(call: &'static str, e: &windows::core::Error) -> Self {
+    fn com(call: &'static str, e: &wasapi_windows::core::Error) -> Self {
         Self { call, hr: e.code(), text: None }
     }
 }
@@ -1063,7 +1065,7 @@ impl Opened {
 fn find_named(name: &str, dir: Direction) -> Result<wasapi::Device, String> {
     let kind = if dir == Direction::Capture { "capture" } else { "render" };
     let enumerator = DeviceEnumerator::new().map_err(werr)?;
-    let devices = enumerator.get_device_collection(&dir).map_err(werr)?;
+    let devices = enumerator.get_device_collection(dir).map_err(werr)?;
     devices.get_device_with_name(name).map_err(|_| {
         let names: Vec<String> = (&devices).into_iter().filter_map(|d| d.ok()?.get_friendlyname().ok()).collect();
         format!("no {kind} endpoint {name:?}; there are: {}", names.join("; "))
@@ -1164,7 +1166,7 @@ fn init_format(
     let (default_hns, _) = client.get_device_period().map_err(|e| Refusal::at("GetDevicePeriod", e))?;
     let init_call = if spec.exclusive {
         let period_hns = spec.period_frames.map_or(default_hns, |n| calculate_period_100ns(i64::from(n), rate));
-        if let Err(e) = client.initialize_client(format, &dir, &StreamMode::EventsExclusive { period_hns }) {
+        if let Err(e) = client.initialize_client(format, dir, StreamMode::EventsExclusive { period_hns }, None) {
             if hresult_of(&e) != AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
                 return Err(Refusal::at("Initialize", e));
             }
@@ -1174,7 +1176,7 @@ fn init_format(
             client = new_client(device, raw, communications)?;
             let period_hns = calculate_period_100ns(i64::from(frames), rate);
             client
-                .initialize_client(format, &dir, &StreamMode::EventsExclusive { period_hns })
+                .initialize_client(format, dir, StreamMode::EventsExclusive { period_hns }, None)
                 .map_err(|e| Refusal::at("Initialize", e))?;
         }
         "Initialize"
@@ -1185,7 +1187,7 @@ fn init_format(
         "InitializeSharedAudioStream"
     } else {
         let mode = StreamMode::EventsShared { autoconvert, buffer_duration_hns: SHARED_BUFFER_HNS };
-        client.initialize_client(format, &dir, &mode).map_err(|e| Refusal::at("Initialize", e))?;
+        client.initialize_client(format, dir, mode, None).map_err(|e| Refusal::at("Initialize", e))?;
         "Initialize"
     };
     let buffer_frames = client.get_buffer_size().map_err(|e| Refusal::at("GetBufferSize", e))?;
@@ -2427,7 +2429,8 @@ impl Com {
 
 impl Drop for Com {
     fn drop(&mut self) {
-        wasapi::deinitialize();
+        // SAFETY: this !Send guard balances one successful COM initialisation on its creating thread.
+        unsafe { wasapi::deinitialize() };
     }
 }
 
@@ -6225,7 +6228,7 @@ mod tests {
 
     #[test]
     fn hresults_have_names() {
-        use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE;
+        use wasapi_windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE;
         assert_eq!(hresult::name(AUDCLNT_E_UNSUPPORTED_FORMAT), "AUDCLNT_E_UNSUPPORTED_FORMAT (0x88890008)");
         assert_eq!(hresult::name(AUDCLNT_E_DEVICE_IN_USE), "AUDCLNT_E_DEVICE_IN_USE (0x8889000A)");
         assert_eq!(hresult::name(HRESULT(0)), "S_OK (0x00000000)");
@@ -6690,7 +6693,7 @@ mod tests {
         assert_eq!(v, Verdict::Fail);
         assert!(line.starts_with("OUTCOME: REFUSED BY THE DRIVER (RefusedCaptureOpens +1"), "{line}");
         assert!(line.contains("Initialize returned AUDCLNT_E_UNSUPPORTED_FORMAT"), "{line}");
-        let in_use = Refusal { call: "Initialize", hr: windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE, text: None };
+        let in_use = Refusal { call: "Initialize", hr: wasapi_windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE, text: None };
         let (v, line) = refusal_outcome(&in_use, "capture", &Refuser::NotTheDriver);
         assert_eq!(v, Verdict::RefusedElsewhere);
         let expect = "OUTCOME: REFUSED, not by the driver's format rules (RefusedCaptureOpens and the loopback's RefusedOpens +0): \

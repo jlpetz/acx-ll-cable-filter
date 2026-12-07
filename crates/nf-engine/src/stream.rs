@@ -17,11 +17,12 @@ use wasapi::{
     AudioCaptureClient, AudioClient, AudioClientProperties, AudioClock, AudioRenderClient, AudioSessionControl, BufferFlags, Device,
     Direction, Handle, SampleType, StreamMode, StreamOption, TimingMode, WasapiError, WaveFormat, calculate_period_100ns,
 };
-use windows::Win32::Foundation::{HANDLE, PROPERTYKEY};
-use windows::Win32::System::Com::STGM_READ;
-use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToBoolean};
+use wasapi_windows::Win32::Foundation::PROPERTYKEY;
+use wasapi_windows::Win32::System::Com::STGM_READ;
+use wasapi_windows::Win32::System::Com::StructuredStorage::PropVariantToBoolean;
+use wasapi_windows::core::GUID;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::SetEvent;
-use windows::core::GUID;
 
 use crate::api::StreamInfo;
 use crate::convert::{SampleFormat, from_mono, to_mono};
@@ -76,7 +77,7 @@ pub(crate) fn stream_format(mix: &WaveFormat) -> (WaveFormat, bool) {
     }
     let channels = mix.get_nchannels().max(1) as usize;
     let mask = mix.get_dwchannelmask();
-    let fmt = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE as usize, channels, (mask != 0).then_some(mask));
+    let fmt = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, channels, (mask != 0).then_some(mask));
     (fmt, true)
 }
 
@@ -104,13 +105,11 @@ pub(crate) fn hns_to_frames(hns: i64, rate: u32) -> usize {
 /// Whether the endpoint advertises RAW processing (no OEM effects ahead of our AEC).
 fn raw_supported(device: &Device) -> bool {
     // SAFETY: the property store and PROPVARIANT come from COM calls on this thread's device and
-    // live for the block; the PROPVARIANT is cleared once, after its last use.
+    // live for the block. The PROPVARIANT from wasapi's windows 0.62 bindings clears itself on drop.
     unsafe {
         let Ok(store) = device.as_immdevice().OpenPropertyStore(STGM_READ) else { return false };
-        let Ok(mut v) = store.GetValue(&PKEY_RAW_SUPPORTED) else { return false };
-        let supported = PropVariantToBoolean(&v).map(|b| b.as_bool()).unwrap_or(false);
-        let _ = PropVariantClear(&mut v);
-        supported
+        let Ok(v) = store.GetValue(&PKEY_RAW_SUPPORTED) else { return false };
+        PropVariantToBoolean(&v).map(|b| b.as_bool()).unwrap_or(false)
     }
 }
 
@@ -358,14 +357,14 @@ impl CaptureStream {
         let fired = self.wait(ms);
         if fired && let Some(e) = &self.event {
             // SAFETY: the stream's own event handle, which lives as long as the stream, and so for the call.
-            let _ = unsafe { SetEvent(e.as_handle()) };
+            let _ = unsafe { SetEvent(llcable_wasapi::event_handle(e)) };
         }
         fired
     }
 
     /// The stream's event, for a wait on it and the output's together; `None` for a polled stream. Valid while it lives.
     pub(crate) fn event(&self) -> Option<HANDLE> {
-        self.event.as_ref().map(Handle::as_handle)
+        self.event.as_ref().map(llcable_wasapi::event_handle)
     }
 }
 
@@ -437,10 +436,12 @@ impl RenderStream {
         let mut client = device.get_iaudioclient()?;
         let mix = client.get_mixformat()?;
         let (def_hns, _) = client.get_device_period()?;
-        client.initialize_client(&mix, &Direction::Render, &StreamMode::PollingShared {
-            autoconvert: false,
-            buffer_duration_hns: buffer_hns.max(2 * def_hns),
-        })?;
+        client.initialize_client(
+            &mix,
+            Direction::Render,
+            StreamMode::PollingShared { autoconvert: false, buffer_duration_hns: buffer_hns.max(2 * def_hns) },
+            None,
+        )?;
         let info = info_for(&name, &mix, hns_to_frames(def_hns, mix.get_samplespersec()), false, false, false);
         Self::finish(client, &mix, info)
     }
@@ -509,14 +510,14 @@ impl RenderSink for RenderStream {
         let bytes = n * self.block_align;
         let Some(dst) = self.scratch.get_mut(..bytes) else { return Err(hr::AUDCLNT_E_BUFFER_SIZE_ERROR) };
         from_mono(format, self.channels, &mono[..n], dst);
-        self.render.write_to_device(n, dst, None).map_err(hr)
+        self.render.write_to_device(dst, None).map_err(hr)
     }
 
     fn write_silence(&mut self, frames: usize) -> Result<(), Hr> {
         let n = frames.min(self.buffer_frames);
         let Some(zeros) = self.zeros.get(..n * self.block_align) else { return Err(hr::AUDCLNT_E_BUFFER_SIZE_ERROR) };
         let flags = BufferFlags { data_discontinuity: false, silent: true, timestamp_error: false };
-        self.render.write_to_device(n, zeros, Some(flags)).map_err(hr)
+        self.render.write_to_device(zeros, Some(flags)).map_err(hr)
     }
 
     fn clock(&mut self) -> Result<Option<ClockReading>, Hr> {
@@ -594,7 +595,7 @@ impl ExclusiveRenderDevice {
 
     /// The device's event (it wants its next buffer). Valid while the device lives.
     pub(crate) fn event(&self) -> HANDLE {
-        self.event.as_handle()
+        llcable_wasapi::event_handle(&self.event)
     }
 
     /// Whether the event has fired since it was last waited on (and resets it: it's an auto-reset event).
@@ -612,7 +613,7 @@ impl PeriodDevice for ExclusiveRenderDevice {
         let frames = frames.get(..self.period).unwrap_or(frames);
         from_mono(self.format, self.channels, frames, &mut self.scratch);
         // A whole buffer, as exclusive mode wants each event (`EventRender` hands exactly a period).
-        self.render.write_to_device(self.period, &self.scratch, None).map_err(hr)
+        self.render.write_to_device(&self.scratch, None).map_err(hr)
     }
 
     fn clock(&mut self) -> Result<Option<ClockReading>, Hr> {
@@ -870,7 +871,7 @@ fn exclusive_candidates(mix: &WaveFormat) -> impl Iterator<Item = (WaveFormat, E
     ExclusiveFormat::ALL.into_iter().map(move |kind| {
         let (store, valid, float) = kind.bits();
         let st = if float { SampleType::Float } else { SampleType::Int };
-        (WaveFormat::new(store, valid, &st, SAMPLE_RATE as usize, channels, (mask != 0).then_some(mask)), kind)
+        (WaveFormat::new(store, valid, st, SAMPLE_RATE as usize, channels, (mask != 0).then_some(mask)), kind)
     })
 }
 
@@ -905,7 +906,7 @@ fn open_exclusive(
     };
     drop(probe);
     first_exclusive(&formats, &choices, |(fmt, kind), period_hns| {
-        let (client, frames) = init_exclusive(device, fmt, &dir, period_hns)?;
+        let (client, frames) = init_exclusive(device, fmt, dir, period_hns)?;
         // A successful open may round up to a different buffer size, including the alignment retry. Another format may take it exactly.
         if let ExclusivePeriods::Exact(wanted) = periods
             && frames != wanted
@@ -919,12 +920,12 @@ fn open_exclusive(
 /// One event-driven exclusive client in `fmt` at `period_hns`, on a fresh client, retried once at the size the driver gives
 /// when it wants its buffer aligned (Microsoft's recovery: the failed client's `GetBufferSize`, and a fresh client).
 /// Returns the client and its buffer (the period) in frames.
-fn init_exclusive(device: &Device, fmt: &WaveFormat, dir: &Direction, mut period_hns: i64) -> Result<(AudioClient, usize), Hr> {
+fn init_exclusive(device: &Device, fmt: &WaveFormat, dir: Direction, mut period_hns: i64) -> Result<(AudioClient, usize), Hr> {
     let code = |e: WasapiError| hr_of(&e);
     let mut realigned = false;
     loop {
         let mut client = device.get_iaudioclient().map_err(code)?;
-        match client.initialize_client(fmt, dir, &StreamMode::EventsExclusive { period_hns }) {
+        match client.initialize_client(fmt, dir, StreamMode::EventsExclusive { period_hns }, None) {
             Ok(()) => {
                 let frames = client.get_buffer_size().map_err(code)? as usize;
                 return Ok((client, frames));
@@ -971,7 +972,7 @@ fn open_shared(
     } else {
         StreamMode::PollingShared { autoconvert, buffer_duration_hns }
     };
-    client.initialize_client(&fmt, &dir, &mode)?;
+    client.initialize_client(&fmt, dir, mode, None)?;
     Ok((client, fmt, autoconvert, def_hns))
 }
 
@@ -1007,42 +1008,42 @@ mod tests {
 
     #[test]
     fn format_rule() {
-        let stereo48 = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
+        let stereo48 = WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None);
         let (f, conv) = stream_format(&stereo48);
         assert!(!conv);
         assert_eq!((f.get_samplespersec(), f.get_nchannels()), (48_000, 2));
         assert_eq!(sample_format(&f), Some(SampleFormat::F32));
 
-        let s16_48 = WaveFormat::new(16, 16, &SampleType::Int, 48_000, 1, None);
+        let s16_48 = WaveFormat::new(16, 16, SampleType::Int, 48_000, 1, None);
         assert!(!stream_format(&s16_48).1);
         assert_eq!(sample_format(&s16_48), Some(SampleFormat::I16));
 
-        let at44 = WaveFormat::new(32, 32, &SampleType::Float, 44_100, 6, Some(0x3F));
+        let at44 = WaveFormat::new(32, 32, SampleType::Float, 44_100, 6, Some(0x3F));
         let (f, conv) = stream_format(&at44);
         assert!(conv);
         assert_eq!((f.get_samplespersec(), f.get_nchannels(), f.get_dwchannelmask()), (48_000, 6, 0x3F));
         assert_eq!(sample_format(&f), Some(SampleFormat::F32));
 
-        let s24 = WaveFormat::new(32, 24, &SampleType::Int, 48_000, 2, None);
+        let s24 = WaveFormat::new(32, 24, SampleType::Int, 48_000, 2, None);
         assert_eq!(sample_format(&s24), Some(SampleFormat::I24In32), "24-in-32: its own encoding");
-        let s32 = WaveFormat::new(32, 32, &SampleType::Int, 48_000, 2, None);
+        let s32 = WaveFormat::new(32, 32, SampleType::Int, 48_000, 2, None);
         assert_eq!(sample_format(&s32), Some(SampleFormat::I32));
     }
 
     #[test]
     fn info_reports_the_period_at_the_stream_rate() {
-        let at44 = WaveFormat::new(32, 32, &SampleType::Float, 44_100, 2, None);
+        let at44 = WaveFormat::new(32, 32, SampleType::Float, 44_100, 2, None);
         let i = info_for("Speakers", &at44, 480, false, true, false);
         assert_eq!(i.sample_rate, 44_100);
         assert!((i.period_ms - 10.0).abs() < 1e-6);
         let s = i.stream_info();
         assert_eq!(s.device_name, "Speakers");
         assert!(s.autoconvert && !s.raw && !s.low_latency && s.exclusive.is_none());
-        let at48 = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
+        let at48 = WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None);
         let i = info_for("Mic", &at48, 144, true, false, true);
         assert!((i.period_ms - 3.0).abs() < 1e-6);
         // Exclusive: the device format is the stream's, and the status names it.
-        let s16 = WaveFormat::new(16, 16, &SampleType::Int, 48_000, 2, None);
+        let s16 = WaveFormat::new(16, 16, SampleType::Int, 48_000, 2, None);
         let e = exclusive_info("CABLE Input", &s16, 96, ExclusiveFormat::I16);
         assert!((e.period_ms - 2.0).abs() < 1e-6 && !e.raw && !e.low_latency && !e.autoconvert);
         assert_eq!(e.stream_info().exclusive, Some("16-bit"));
@@ -1055,7 +1056,7 @@ mod tests {
     /// mix's rate (exclusive mode can't convert), and each reads as the converter's format.
     #[test]
     fn exclusive_formats_are_48_khz_at_the_mix_channels() {
-        let mix = WaveFormat::new(32, 32, &SampleType::Float, 44_100, 2, Some(0x3));
+        let mix = WaveFormat::new(32, 32, SampleType::Float, 44_100, 2, Some(0x3));
         let c: Vec<(WaveFormat, ExclusiveFormat)> = exclusive_candidates(&mix).collect();
         assert_eq!(c.iter().map(|(_, k)| *k).collect::<Vec<_>>(), ExclusiveFormat::ALL);
         for (f, _) in &c {
@@ -1073,7 +1074,7 @@ mod tests {
         assert_eq!(hr_of(&WasapiError::ClientNotInit), hr::AUDCLNT_E_NOT_INITIALIZED);
         assert_eq!(hr_of(&WasapiError::DataLengthTooShort { received: 1, expected: 2 }), hr::AUDCLNT_E_BUFFER_SIZE_ERROR);
         assert_eq!(hr_of(&WasapiError::EventTimeout), hr::E_FAIL);
-        let w = windows::core::Error::from(windows::core::HRESULT(hr::AUDCLNT_E_DEVICE_INVALIDATED));
+        let w = wasapi_windows::core::Error::from(wasapi_windows::core::HRESULT(hr::AUDCLNT_E_DEVICE_INVALIDATED));
         assert_eq!(hr_of(&WasapiError::Windows(w)), hr::AUDCLNT_E_DEVICE_INVALIDATED);
     }
 }

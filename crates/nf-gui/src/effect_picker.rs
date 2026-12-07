@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
-use windows::core::{HRESULT, w};
+use windows::core::w;
 
 /// The active window on the GUI thread. An HWND is valid across threads in this process.
 pub fn owner() -> usize {
@@ -47,7 +47,7 @@ fn show(owner: usize) -> windows::core::Result<Option<PathBuf>> {
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("CLAP effects"), pszSpec: w!("*.clap") }])?;
         dialog.SetTitle(w!("Choose a CLAP effect"))?;
         match dialog.Show((owner != 0).then_some(HWND(owner as _))) {
-            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
             result => result?,
         }
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;

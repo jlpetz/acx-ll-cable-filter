@@ -25,14 +25,13 @@ use windows::Win32::Foundation::{
     ERROR_SIGNATURE_OSATTRIBUTE_MISMATCH, ERROR_SUCCESS_REBOOT_REQUIRED, ERROR_TIMEOUT, ERROR_UNKNOWN_EXCEPTION, ERROR_WRONG_INF_STYLE,
     WIN32_ERROR,
 };
-use windows::core::HRESULT;
 
 /// `(code, "NAME")` pairs from the constants themselves.
 macro_rules! named {
     ($($c:ident),* $(,)?) => { &[$(($c.0, stringify!($c))),*] };
 }
 
-/// Win32 and SetupAPI codes (SetupAPI's are 0xE000xxxx, which `HRESULT::from_win32` keeps as they are).
+/// Win32 and SetupAPI codes (SetupAPI's are 0xE000xxxx, which `WIN32_ERROR::to_hresult` keeps as they are).
 #[rustfmt::skip]
 const ERRORS: &[(u32, &str)] = named![
     ERROR_INVALID_FUNCTION, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE,
@@ -120,7 +119,7 @@ impl WinError {
 
     /// The system's message for the code, if it has one.
     pub fn message(&self) -> String {
-        HRESULT::from_win32(self.code).message().trim().to_owned()
+        WIN32_ERROR(self.code).to_hresult().message().trim().to_owned()
     }
 }
 
@@ -157,7 +156,7 @@ mod tests {
 
     #[test]
     fn errors_keep_their_codes_and_name_the_call() {
-        // A SetupAPI code stays itself through HRESULT::from_win32 and back
+        // A SetupAPI code stays itself through WIN32_ERROR::to_hresult and back.
         let e = windows::core::Error::from(ERROR_NO_COMPAT_DRIVERS);
         assert_eq!(win32_code(&e), 0xE000_0228);
         let e = windows::core::Error::from(ERROR_ACCESS_DENIED);

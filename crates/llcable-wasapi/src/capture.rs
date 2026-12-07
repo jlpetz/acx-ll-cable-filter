@@ -2,8 +2,8 @@ use wasapi::{
     AudioClient, BufferFlags, Device, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, TimingMode, WasapiError, WaveFormat,
     calculate_period_100ns,
 };
+use wasapi_windows::Win32::Media::Audio::{AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_ERROR, IAudioCaptureClient, IAudioRenderClient};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Media::Audio::{AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_ERROR, IAudioCaptureClient, IAudioRenderClient};
 
 use crate::convert::{SampleFormat, to_stereo};
 
@@ -51,17 +51,19 @@ impl Capture {
             return Err(format!("This source has {channels} channels; select a mono or stereo endpoint."));
         }
         let mask = mix.get_dwchannelmask();
-        let fmt = |bits, valid, kind| WaveFormat::new(bits, valid, &kind, RATE, channels, (mask != 0).then_some(mask));
+        let fmt = |bits, valid, kind| WaveFormat::new(bits, valid, kind, RATE, channels, (mask != 0).then_some(mask));
         let (default, min) = probe.get_device_period().map_err(|e| e.to_string())?;
         if loopback.is_some() {
             let float = fmt(32, 32, SampleType::Float);
             let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
             // wasapi sets LOOPBACK on a shared capture stream created on a render endpoint.
             client
-                .initialize_client(&float, &Direction::Capture, &StreamMode::EventsShared {
-                    autoconvert: true,
-                    buffer_duration_hns: 400_000.max(2 * default),
-                })
+                .initialize_client(
+                    &float,
+                    Direction::Capture,
+                    StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 400_000.max(2 * default) },
+                    None,
+                )
                 .map_err(|e| e.to_string())?;
             let period = (default as f64 * RATE as f64 / 10_000_000.).round().max(1.) as usize;
             let mut result = Self::finish(client, SampleFormat::F32, channels, false, period).map_err(|e| e.to_string())?;
@@ -98,10 +100,12 @@ impl Capture {
         }
         client = device.get_iaudioclient().map_err(|e| e.to_string())?;
         client
-            .initialize_client(&float, &Direction::Capture, &StreamMode::EventsShared {
-                autoconvert: true,
-                buffer_duration_hns: 400_000.max(2 * default),
-            })
+            .initialize_client(
+                &float,
+                Direction::Capture,
+                StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 400_000.max(2 * default) },
+                None,
+            )
             .map_err(|e| e.to_string())?;
         let period = (default as f64 * RATE as f64 / 10_000_000.).round().max(1.) as usize;
         Self::finish(client, SampleFormat::F32, channels, false, period).map_err(|e| e.to_string())
@@ -123,7 +127,7 @@ impl Capture {
         self.frames
     }
     pub fn event(&self) -> HANDLE {
-        self.event.as_handle()
+        crate::event_handle(&self.event)
     }
     pub fn start(&self) -> Result<(), WasapiError> {
         if let Some(k) = &self.keepalive {
@@ -194,10 +198,12 @@ struct KeepAlive {
 impl KeepAlive {
     fn open(device: &Device, mix: &WaveFormat) -> Result<Self, WasapiError> {
         let mut client = device.get_iaudioclient()?;
-        client.initialize_client(mix, &Direction::Render, &StreamMode::PollingShared {
-            autoconvert: false,
-            buffer_duration_hns: 1_000_000,
-        })?;
+        client.initialize_client(
+            mix,
+            Direction::Render,
+            StreamMode::PollingShared { autoconvert: false, buffer_duration_hns: 1_000_000 },
+            None,
+        )?;
         // SAFETY: the initialized render client owns the requested COM service.
         let render = unsafe { client.as_iaudioclient().GetService::<IAudioRenderClient>()? };
         let frames = client.get_buffer_size()?;
@@ -221,7 +227,7 @@ fn exclusive(device: &Device, format: &WaveFormat, mut period: i64) -> Result<Au
     let mut align = true;
     loop {
         let mut client = device.get_iaudioclient()?;
-        match client.initialize_client(format, &Direction::Capture, &StreamMode::EventsExclusive { period_hns: period }) {
+        match client.initialize_client(format, Direction::Capture, StreamMode::EventsExclusive { period_hns: period }, None) {
             Ok(()) => return Ok(client),
             Err(WasapiError::Windows(e)) if align && e.code().0 as u32 == 0x88890019 => {
                 period = calculate_period_100ns(i64::from(client.get_buffer_size()?), RATE as i64);

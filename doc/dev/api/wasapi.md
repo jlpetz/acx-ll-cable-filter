@@ -1,7 +1,15 @@
-# wasapi 0.26.0: API reference for noise-filter
+# WASAPI bindings used by noise-filter
 
-Read from the crate source, not the docs.rs pages. Pinned as `wasapi = "=0.26.0"` on `windows 0.62.2` /
-`windows-core 0.62.2`, which are the same versions `nf-engine` uses, so the raw COM types match.
+The workspace pins `wasapi = "=0.28.0"`. This release still exchanges `windows` and `windows-core` 0.62.2 COM types.
+`initialize_client` takes the direction and stream mode by value. Pass `None` for its new session GUID to preserve the
+default session. Device enumeration and `WaveFormat::new` also take their small enums by value. `write_to_device`
+derives the frame count from the byte slice. `read_from_device` now fills silent packets with zeroes. Its device
+position and 100 ns QPC timestamp have the same units. `deinitialize` requires an unsafe call that balances a
+successful initialisation on the same thread, after the last COM object is dropped. [wasapi 0.28.0](https://docs.rs/wasapi/0.28.0/wasapi/)
+
+## Archived 0.26.0 source reference
+
+The signatures, examples, pitfalls and source line numbers below describe the earlier 0.26.0 dependency.
 
 **References.** `src/…`, `examples/…` and `tests/…` are relative to
 `C:\Users\Administrator\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wasapi-0.26.0\`.

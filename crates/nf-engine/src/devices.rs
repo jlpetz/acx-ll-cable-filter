@@ -83,8 +83,8 @@ fn list_on_this_thread() -> Result<Vec<DeviceInfo>, EngineError> {
     for (dir, flow) in [(Direction::Capture, Flow::Capture), (Direction::Render, Flow::Render)] {
         let console = default_id(&en, dir, Role::Console);
         let comms = default_id(&en, dir, Role::Communications);
-        let coll = en.get_device_collection(&dir).map_err(fail)?;
-        // Index access, not the collection's iterator: that one unwraps a COM call on every step.
+        let coll = en.get_device_collection(dir).map_err(fail)?;
+        // Report a count failure to the caller, but skip a device that disappeared after the count.
         let n = coll.get_nbr_devices().map_err(fail)?;
         for i in 0..n {
             let Ok(d) = coll.get_device_at_index(i) else { continue };
@@ -120,7 +120,7 @@ fn mix_format(d: &Device) -> Result<(u32, u16), WasapiError> {
 
 /// The default endpoint's id for a direction and role, if there is one.
 pub(crate) fn default_id(en: &DeviceEnumerator, dir: Direction, role: Role) -> Option<String> {
-    en.get_default_device_for_role(&dir, &role).ok()?.get_id().ok()
+    en.get_default_device_for_role(dir, role).ok()?.get_id().ok()
 }
 
 /// Opens the endpoint `id`, or the console default for `dir` when `id` is `None`. Checks that it
@@ -132,7 +132,7 @@ pub(crate) fn resolve(en: &DeviceEnumerator, id: Option<&str>, dir: Direction, r
     }
     let device = match id {
         Some(id) => en.get_device(id),
-        None => en.get_default_device_for_role(&dir, &Role::Console),
+        None => en.get_default_device_for_role(dir, Role::Console),
     };
     let device = device.map_err(|e| match hr_of(&e) {
         hr::E_NOTFOUND | hr::E_INVALIDARG => StartFailure::NotFound(role),

@@ -424,7 +424,7 @@ fn open_session(
     }
     let out_name = out_dev.as_ref().and_then(|d| d.get_friendlyname().ok()).unwrap_or_default();
     let out_cable = is_virtual_cable(&out_name) || out_adapter.as_deref().is_some_and(is_virtual_cable);
-    let default_out = en.get_default_device_for_role(&Direction::Render, &Role::Console).ok().and_then(|d| d.get_id().ok());
+    let default_out = en.get_default_device_for_role(Direction::Render, Role::Console).ok().and_then(|d| d.get_id().ok());
     let out_default = default_out.is_some() && default_out == ids_out;
     if let Some(w) = output_check(out_default, out_cable, out_name.clone(), config.io.output_exclusive) {
         warnings.push(w);

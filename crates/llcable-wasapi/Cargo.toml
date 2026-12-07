@@ -8,4 +8,5 @@ publish.workspace = true
 
 [dependencies]
 wasapi.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Threading"] }
+wasapi-windows = { workspace = true, features = ["Win32_Media_Audio"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }

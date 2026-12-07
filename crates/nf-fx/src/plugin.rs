@@ -175,7 +175,7 @@ impl Plugin {
                 };
                 format!("Cannot load CLAP effect '{}': {cause}.{advice}", path.display())
             })?;
-            let entry = (*lib.get::<*const clap_plugin_entry>(b"clap_entry\0").map_err(|_| "Effect does not export clap_entry")?)
+            let entry = (*lib.get::<*const clap_plugin_entry>(c"clap_entry").map_err(|_| "Effect does not export clap_entry")?)
                 .as_ref()
                 .ok_or("Null CLAP entry")?;
             if !clap_version_is_compatible(entry.clap_version) || !entry.init.ok_or("Missing CLAP entry initialization")?(name.as_ptr()) {

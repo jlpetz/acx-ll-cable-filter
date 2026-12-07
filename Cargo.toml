@@ -46,13 +46,15 @@ nnnoiseless = { version = "=0.5.2", default-features = false }
 # Patched below (vendor/README.md): its per-call FTZ/DAZ is the `denormal-guard` feature, off unless nf-stages'
 # `sonora-denormal-guard` is on.
 sonora = "=0.3.0"
-wasapi = "=0.26.0"
+wasapi = "=0.28.0"
 windows-reactor = "=0.100.0"
 # ONNX Runtime 1.31.0 (TODO 1, 5). Only nf-ort links it, and nf-engine and nf-app only with their `onnx` feature. No
 # ndarray, tracing or copy-dylibs: ort-sys links pyke's static build (which on Windows always includes DirectML, delay-loaded
 # by nf-ort's build.rs) and checks the archive's SHA-256 against its own table.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-31"] }
-windows = "0.62.2"
+windows = "0.101.0"
+# wasapi 0.28 exposes COM interfaces and format/property types from this binding generation.
+wasapi-windows = { package = "windows", version = "=0.62.2" }
 rtrb = "=0.4.1"
 rlsf = "=0.2.3"
 realfft = "3.5"

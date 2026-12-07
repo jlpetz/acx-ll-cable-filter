@@ -46,7 +46,7 @@ fn record(endpoint: &Endpoint, order: &str, stop: &AtomicBool) -> Result<Recordi
     let device = find_endpoint(endpoint)?;
     let cap = || -> Result<Capture, String> {
         let spec = StreamSpec { mode: Mode::Communications, ..StreamSpec::SHARED_FLOAT };
-        let mono = WaveFormat::new(16, 16, &SampleType::Int, protocol::SAMPLE_RATE as usize, 1, Some(4));
+        let mono = WaveFormat::new(16, 16, SampleType::Int, protocol::SAMPLE_RATE as usize, 1, Some(4));
         let client = init_format(&device, Direction::Capture, &spec, false, &mono, true).map_err(|e| e.to_string())?;
         let mix = client.client.get_mixformat().map_err(werr)?;
         println!(
@@ -86,9 +86,9 @@ fn record(endpoint: &Endpoint, order: &str, stop: &AtomicBool) -> Result<Recordi
     let mut samples = Vec::with_capacity(2 * (LEAD + ACTIVE + TAIL));
     let mut packets = Vec::with_capacity(8_192);
     let mut clipped = false;
-    let mut handles = vec![capture.event.as_handle()];
+    let mut handles = vec![llcable_wasapi::event_handle(&capture.event)];
     if let Some(h) = &helper {
-        handles.push(h.event.as_handle());
+        handles.push(llcable_wasapi::event_handle(&h.event));
     }
     let start = Instant::now();
     let _audio = ProAudio::join();

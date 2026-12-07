@@ -11,7 +11,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Foundation::ERROR_GEN_FAILURE;
 use windows::Win32::Media::Audio::DEVINTERFACE_AUDIO_CAPTURE;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoGetActivationFactory, RoInitialize, RoUninitialize};
-use windows::core::{HSTRING, Interface, RuntimeName, Type};
+use windows::core::{HSTRING, Interface, RuntimeName};
 
 /// Effect types in the order reported for each recording category, using Windows' default audio processing.
 /// An empty list means Windows reported no effects. A category that couldn't be queried retains its error.
@@ -95,8 +95,8 @@ fn config_error(cr: CONFIGRET) -> io::Error {
 fn effects_for(factory: &IAudioEffectsManagerStatics, interface: &HSTRING, category: MediaCategory) -> windows::core::Result<Vec<String>> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: the typed factory and borrowed HSTRING outlive the ABI call. On success Windows returns an owned reference
-    // to the manager's default interface. from_abi checks for null and takes ownership, as in the SDK's generated projection.
-    let manager: AudioCaptureEffectsManager = unsafe {
+    // to the manager's default interface. Check for null before transferring ownership to the projection.
+    let manager = unsafe {
         (factory.vtable().CreateAudioCaptureEffectsManagerWithMode)(
             factory.as_raw(),
             std::mem::transmute_copy(interface),
@@ -105,7 +105,10 @@ fn effects_for(factory: &IAudioEffectsManagerStatics, interface: &HSTRING, categ
             &mut raw,
         )
         .ok()?;
-        Type::from_abi(raw)?
+        if raw.is_null() {
+            return Err(windows::core::Error::empty());
+        }
+        AudioCaptureEffectsManager::from_raw(raw)
     };
     let effects = manager.GetAudioCaptureEffects()?;
     (0..effects.Size()?).map(|index| Ok(effect_name(effects.GetAt(index)?.AudioEffectType()?))).collect()
@@ -147,6 +150,6 @@ mod tests {
         let interfaces = |s: &str| single_capture_interface(&s.encode_utf16().collect::<Vec<_>>());
         assert_eq!(interfaces("\0").unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(interfaces("one\0two\0\0").unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(interfaces("two\0\0").unwrap().to_string(), "two");
+        assert_eq!(interfaces("two\0\0").unwrap().to_string_lossy(), "two");
     }
 }

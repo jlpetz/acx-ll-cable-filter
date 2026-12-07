@@ -252,7 +252,7 @@ fn stream(player: &mut Render, recorder: &mut Capture, clip: &Clip, format: Form
     let mut tap_check = Comparison::new(&clip.expected, false);
     let mut tap_buffer = [[0.; 2]; 512];
     let mut sent = 0usize;
-    let handles = [recorder.event.as_handle(), player.event.as_handle()];
+    let handles = [llcable_wasapi::event_handle(&recorder.event), llcable_wasapi::event_handle(&player.event)];
     let deadline = Instant::now() + Duration::from_secs(3);
     let _audio = ProAudio::join();
     // Send leading and trailing silence so a clipped first/last packet is also detected.
@@ -343,7 +343,7 @@ mod tests {
     fn shared_check_requires_both_pcm_widths_and_exercises_the_low_valid_bit() {
         assert!(is_device_pcm24(&Format::Pcm24.wave()));
         assert!(!is_device_pcm24(&Format::Float.wave()));
-        assert!(!is_device_pcm24(&WaveFormat::new(32, 32, &SampleType::Int, 48_000, 2, None)));
+        assert!(!is_device_pcm24(&WaveFormat::new(32, 32, SampleType::Int, 48_000, 2, None)));
         let clip = Clip::shared_pcm24();
         let mut odd = [0; 2];
         for &frame in &clip.expected {

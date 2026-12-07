@@ -29,7 +29,8 @@ impl Com {
 
 impl Drop for Com {
     fn drop(&mut self) {
-        wasapi::deinitialize();
+        // SAFETY: this !Send guard balances one successful COM initialisation on its creating thread.
+        unsafe { wasapi::deinitialize() };
     }
 }
 

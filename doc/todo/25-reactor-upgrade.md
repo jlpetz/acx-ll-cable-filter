@@ -1,6 +1,6 @@
 # Reactor 0.101 and a single Simple/Advanced app
 
-The owner asked for an assessment before the physical Windows 11 test. The sequence below is proposed. The tester ZIP from `38dfa03` is the working 0.100 comparison build.
+The owner chose to update the other dependencies first, with both GUIs and their existing tests still on Reactor 0.100. The tester ZIP from `38dfa03` is the comparison build for the physical Windows 11 trial.
 
 ## Scope of the port
 
@@ -13,6 +13,10 @@ On 2026-12-07 an isolated copy of `38dfa03` was checked against `windows-reactor
 
 Reactor now supports an application-owned tray icon and window lifetime. Reopening a closed window creates a fresh component. Keep the audio session owned above that window if tray operation is enabled. Minimise is a separate case: the placement observer intentionally excludes it. Verify real minimise/restore, UI polling stopped and resumed, the effect worker still advancing, and a continuous virtual recording without unexplained frame loss (TODO 8 and 12). Keep explicit Quit and the existing headless cable workflow. [Tray lifecycle](https://github.com/microsoft/windows-rs/pull/5046) · [Window placement](https://github.com/microsoft/windows-rs/pull/5040)
 
+The Reactor maintainer confirmed that the old in-memory view recorder has no successor. Microsoft's suite operates real controls with Windows UI Automation. On the dev box, `tools/test_gui_expanders.ps1 -TargetProcessId <PID>` checked the rebuilt legacy window on a private desktop. It expanded Diagnostics and Measure latency, verified the contents in both, observed a device refresh start and finish, and closed one section while the other stayed open. A separate small window on exact 0.101 kept both sections open across five timer refreshes. Run the same shipped-window test after the port. [Maintainer's answer](https://github.com/microsoft/windows-rs/issues/5434) · [Microsoft's tests](https://github.com/microsoft/windows-rs/blob/101/crates/tests/libs/reactor/readme.md)
+
+The 21 old-harness tests cover seven offline production GUI interactions, four opt-in device scenarios and ten prototype interactions. Use ordinary Rust tests for routing, alarm severity, geometry and cancelled gestures. Exercise preset save/load, expanding sections and route edits through real controls. Retain independent audio and driver assertions for live edits, delay alignment, Windows effects and worker failure. Run actual pointer capture and hit testing on an interactive desktop.
+
 ## Simple and Advanced
 
 Use the existing mixer's `llcable_audio::Session` and routing graph for both views. Simple exposes one mic, optional echo reference, ordered effects and one destination. Advanced exposes the other sources, sends and mixes. A view change selects controls and leaves all running routes intact. Verify that two recordings continue across the switch and that opening cable diagnostics starts no feed.
@@ -21,12 +25,17 @@ The legacy window owns an `nf_engine::Engine`. Its processing presets keep the s
 
 ## Follow-up order
 
-1. Run both uplifted apps on the dev box, including the interaction and minimised-window checks. Produce a new GitHub tester ZIP.
-2. Try the ZIP on a clean physical Windows 11 host. Begin with bare cable playback, then standard-user diagnostics and broker consent, a dry and processed mic split, real speaker echo and latency, and at least 30 minutes across independent device clocks (TODO 10, 13, 18, 19 and 24).
-3. After the first clean ZIP install, trial a thin Inno wrapper on a disposable VM for fresh install, upgrade with presets, restart handling and uninstall. The longer hardware checks can continue alongside it. Formal HLK remains in TODO 23. [Tester guide](../tester-build.md)
+1. Update the audio, Windows and plugin-host dependencies and run the existing Reactor 0.100 suite and virtual-device checks. Keep this as a separate regression baseline.
+2. Port the two existing GUIs to Reactor 0.101 and run their interaction and minimised-window checks. Reuse the mixer's running session for Simple/Advanced once legacy presets, controls and timing measurements have equivalents. Produce a new GitHub tester ZIP.
+3. Try the ZIP on a clean physical Windows 11 host. Begin with bare cable playback, then standard-user diagnostics and broker consent, a dry and processed mic split, real speaker echo and latency, and at least 30 minutes across independent device clocks (TODO 10, 13, 18, 19 and 24).
+4. After the first clean ZIP install, trial a thin Inno wrapper on a disposable VM for fresh install, upgrade with presets, restart handling and uninstall. The longer hardware checks can continue alongside it. Formal HLK remains in TODO 23. [Tester guide](../tester-build.md)
 
 ## Dependency audit
 
 `cargo-outdated` 0.19.0 resolved the relative Sonora patch against its own temporary directory. Version 0.20.0 fixes this. `cargo outdated --workspace --depth 2` completed using the real vendored patch. `cargo update --dry-run --verbose` reports what Cargo can update under our current requirements, including transitive dependencies. [Upstream fix](https://github.com/kbknapp/cargo-outdated/pull/444)
 
-At `38dfa03` the compatible direct updates were `realfft` 3.5.0 → 3.5.1, `log` 0.4.34 → 0.4.35 and `serde_json` 1.0.154 → 1.0.156. Other direct updates were Reactor 0.100 → 0.101, `windows` 0.62.2 and `windows-sys` 0.61.2 → 0.101, `wasapi` 0.26 → 0.28 and `libloading` 0.8.9 → 0.9.1. Assess the audio and plugin-host changes separately. WASAPI 0.28 still uses the 0.62 series of Windows COM types. [WASAPI manifest](https://docs.rs/crate/wasapi/0.28.0/source/Cargo.toml)
+Updated `realfft` 3.5.0 → 3.5.1, `log` 0.4.34 → 0.4.35, `serde_json` 1.0.154 → 1.0.156, `windows` 0.62.2 and `windows-sys` 0.61.2 → 0.101.0, `wasapi` 0.26 → 0.28 and `libloading` 0.8.9 → 0.9.1. WASAPI 0.28 exposes Windows 0.62.2 COM types, so the WASAPI-facing code explicitly uses those bindings. The dependency report still lists both Windows versions and the pending Reactor upgrade. [WASAPI manifest](https://docs.rs/crate/wasapi/0.28.0/source/Cargo.toml)
+
+The 0.100 regression baseline passed strict workspace Clippy, 1,255 default Rust tests, 31 GUI example tests, 127 Python tests and both offline PowerShell checks. Four released CLAPs loaded in the rebuilt restricted worker, including its exit and dry fallback checks. Installed cables A and B passed live checks for 24-in-32 negotiation in both open orders, bit-exact capture, digital silence and returning markers, adding and removing a mixer route while another ran, and detecting Windows effects in both capture categories.
+
+With cable A at 128 frames, three shared and three exclusive `stamps` runs per version checked all eight restarts each. A shorter shared run (`--packets 40 --resumes 4`) intermittently reported a first-run timestamp 8 or 16 frames off the driver's packet grid after a capture discontinuity. Both release tools passed 16/16 in a rotating comparison. The debug binaries reproduced the same 16-frame offset on both sides of the upgrade, including a fresh build of `c4afbb3`. Its cause is open. The probe reads engineering statistics synchronously while holding the captured packet. To distinguish a partial WASAPI packet from a driver timestamp error, capture the frame positions and lengths surrounding the first-run discontinuity. Keep the original failure criteria.

@@ -1,6 +1,6 @@
 use wasapi::{AudioClient, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, TimingMode, WasapiError, WaveFormat};
+use wasapi_windows::Win32::Media::Audio::IAudioRenderClient;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Media::Audio::IAudioRenderClient;
 
 /// Event-driven, shared 48 kHz playback. Stereo endpoints preserve L/R. A mono endpoint receives their average.
 /// Request the smallest supported shared period. If the device rate differs, use Windows' rate converter.
@@ -35,7 +35,7 @@ impl Playback {
             return Err("For playback select a mono or stereo endpoint.".into());
         }
         let mask = mix.get_dwchannelmask();
-        let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, channels, (mask != 0).then_some(mask));
+        let format = WaveFormat::new(32, 32, SampleType::Float, 48_000, channels, (mask != 0).then_some(mask));
         let period = if prefer_minimum
             && let Ok(periods) = client.get_shared_mode_engine_period(&format)
             && periods.min > 0
@@ -46,10 +46,12 @@ impl Playback {
             client = device.get_iaudioclient().map_err(|e| e.to_string())?;
             let (default, _) = client.get_device_period().map_err(|e| e.to_string())?;
             client
-                .initialize_client(&format, &Direction::Render, &StreamMode::EventsShared {
-                    autoconvert: true,
-                    buffer_duration_hns: 400_000.max(default * 2),
-                })
+                .initialize_client(
+                    &format,
+                    Direction::Render,
+                    StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 400_000.max(default * 2) },
+                    None,
+                )
                 .map_err(|e| e.to_string())?;
             (default as f64 * 48_000. / 10_000_000.).round().max(1.) as usize
         };
@@ -69,7 +71,7 @@ impl Playback {
         self.capacity
     }
     pub fn event(&self) -> HANDLE {
-        self.event.as_handle()
+        crate::event_handle(&self.event)
     }
     pub fn start(&self) -> Result<(), WasapiError> {
         self.client.start_stream()
