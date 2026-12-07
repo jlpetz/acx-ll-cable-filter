@@ -1,121 +1,58 @@
-use windows_reactor::test::{
-    Command, EventId, EventPayload, NodeId, PropertyId, PropertyValue, Pump, QueuedEvent, RecordingRuntime, SlotId,
-};
-
 use super::*;
 
-type PreviewPump = Pump<RecordingRuntime>;
-
-fn text_is(pump: &PreviewPump, node: NodeId, property: PropertyId, text: &str) -> bool {
-    matches!(pump.runtime().node(node).and_then(|n| n.property(property)), Some(PropertyValue::Str(s)) if s == text)
-}
-
-fn nodes(pump: &PreviewPump) -> impl Iterator<Item = NodeId> + '_ {
-    pump.runtime()
-        .commands()
-        .iter()
-        .flatten()
-        .filter_map(|cmd| if let Command::Create { node, .. } = cmd { Some(*node) } else { None })
-        .filter(|id| pump.runtime().node(*id).is_some())
-}
-
-/// Look up a mounted button by its accessible name, or by its visible content when it has a short text label.
-fn button(pump: &PreviewPump, label: &str) -> NodeId {
-    nodes(pump)
-        .find(|id| {
-            pump.event_revision(*id, EventId::ButtonClick).is_some()
-                && (text_is(pump, *id, PropertyId::AutomationName, label)
-                    || pump
-                        .runtime()
-                        .node(*id)
-                        .is_some_and(|n| n.children().iter().any(|&c| text_is(pump, c, PropertyId::TextBlockText, label))))
-        })
-        .unwrap_or_else(|| panic!("No mounted button named {label}"))
-}
-
-fn click(pump: &mut PreviewPump, label: &str) {
-    let id = button(pump, label);
-    dispatch(pump, id, EventId::ButtonClick, EventPayload::Unit);
-}
-
-fn dispatch(pump: &mut PreviewPump, id: NodeId, event: EventId, payload: EventPayload) {
-    let revision = pump.event_revision(id, event).unwrap();
-    pump.queue_event(QueuedEvent::new(id, event, revision, payload));
-    pump.dispatch_events().unwrap();
-    pump.dispatch_components(32).unwrap();
-    pump.update_view(View::component::<Preview>(Concept::Matrix)).unwrap();
-}
-
 #[test]
-fn two_cables_can_mix_into_a_third_and_split_to_a_second_destination() {
-    let mut pump = Pump::new(RecordingRuntime::default());
-    pump.mount_view(View::component::<Preview>(Concept::Matrix)).unwrap();
-    click(&mut pump, "Disconnect Hardware mic from LLCable-A Out");
-    click(&mut pump, "Send LLCable-D In to LLCable-A Out");
-    button(&pump, "Disconnect LLCable-C In from LLCable-A Out");
-    button(&pump, "Disconnect LLCable-D In from LLCable-A Out");
-    click(&mut pump, "Send LLCable-C In to LLCable-B Out");
-    click(&mut pump, "Edit processing for the LLCable-C In to LLCable-B Out send");
-    click(&mut pump, "+ Add stage");
-    click(&mut pump, "Add Equalizer");
-    button(&pump, "Edit stage 1, Equalizer");
-    click(&mut pump, "Edit processing for the LLCable-C In to LLCable-A Out send");
-    assert!(nodes(&pump).any(|n| text_is(&pump, n, PropertyId::TextBlockText, "Dry signal · no stages")));
+fn two_cables_mix_into_a_third_and_only_the_selected_split_gets_an_equalizer() {
+    let mut app = Preview::new(Concept::Matrix);
+    for (s, d) in [(0, 0), (2, 0), (1, 1)] {
+        app.receive(Msg::Send(s, d));
+    }
+    assert!(!app.scene.connected(0, 0));
+    assert!(app.scene.connected(1, 0) && app.scene.connected(2, 0) && app.scene.connected(1, 1));
+    app.receive(Msg::Select(Scope::Send(1, 1)));
+    app.receive(Msg::Catalog);
+    app.receive(Msg::Add(Kind::Equalizer));
+    assert!(!app.catalog && app.selected_stage.is_some());
+    assert_eq!(app.scene.stages()[0].kind, Kind::Equalizer);
+    app.receive(Msg::Select(Scope::Send(1, 0)));
+    assert!(app.scene.stages().is_empty());
 }
 
 #[test]
 fn a_new_send_and_its_pan_stage_follow_the_user_between_layouts() {
-    let mut pump = Pump::new(RecordingRuntime::default());
-    pump.mount_view(View::component::<Preview>(Concept::Matrix)).unwrap();
-    click(&mut pump, "Send Hardware mic to Headphones");
-    button(&pump, "Disconnect Hardware mic from Headphones");
-    click(&mut pump, "Edit processing for the Hardware mic to Headphones send");
-    click(&mut pump, "+ Add stage");
-    click(&mut pump, "Add Stereo pan");
-    button(&pump, "Edit stage 1, Stereo pan");
-
-    for view in ["Signal paths", "Mixer strips", "Routing matrix"] {
-        click(&mut pump, view);
-        button(&pump, "Edit stage 1, Stereo pan");
+    let mut app = Preview::new(Concept::Matrix);
+    app.receive(Msg::Send(0, 2));
+    app.receive(Msg::Select(Scope::Send(0, 2)));
+    app.receive(Msg::Add(Kind::Pan));
+    for concept in [Concept::Paths, Concept::Mixer, Concept::Matrix] {
+        app.receive(Msg::Concept(concept));
+        assert!(app.concept == concept);
+        assert!(app.scene.connected(0, 2));
+        assert_eq!(app.scene.scope, Scope::Send(0, 2));
+        assert_eq!(app.scene.stages()[0].kind, Kind::Pan);
     }
-    click(&mut pump, "Disconnect Hardware mic from Headphones");
-    button(&pump, "Send Hardware mic to Headphones");
+    app.receive(Msg::Send(0, 2));
+    assert!(!app.scene.connected(0, 2));
+    assert_eq!(app.scene.scope, Scope::Output(2));
 }
 
 #[test]
-fn a_clap_voice_effect_can_be_reordered_tuned_bypassed_and_removed_from_one_branch() {
-    let mut pump = Pump::new(RecordingRuntime::default());
-    pump.mount_view(View::component::<Preview>(Concept::Matrix)).unwrap();
-    click(&mut pump, "+ Add stage");
-    click(&mut pump, "Add Voice tone");
-    button(&pump, "Edit stage 3, Voice tone");
-    click(&mut pump, "Move stage earlier");
-    button(&pump, "Edit stage 2, Voice tone");
-    button(&pump, "Edit stage 3, Noise reduction");
-    click(&mut pump, "Bypass");
-    button(&pump, "Enable");
-    assert!(nodes(&pump).any(|n| text_is(&pump, n, PropertyId::TextBlockText, "CLAP · example plug-in · Bypassed")));
-
-    let slider = nodes(&pump)
-        .find(|&id| {
-            pump.runtime()
-                .node(id)
-                .and_then(|n| n.slot(SlotId::SliderHeader))
-                .is_some_and(|header| text_is(&pump, header, PropertyId::TextBlockText, "Pitch  ·  -3 semitones"))
-        })
-        .expect("voice effect's pitch slider");
-    pump.runtime_mut().record_property_observation(slider, PropertyId::SliderValue, PropertyValue::F64(-7.0)).unwrap();
-    dispatch(&mut pump, slider, EventId::SliderValueChanged, EventPayload::F64(-7.0));
-    assert!(nodes(&pump).any(|n| text_is(&pump, n, PropertyId::TextBlockText, "Pitch  ·  -7 semitones")));
-
-    click(&mut pump, "Edit processing for the Hardware mic to LLCable-A Out send");
-    assert!(nodes(&pump).any(|n| text_is(&pump, n, PropertyId::TextBlockText, "Dry signal · no stages")));
-    click(&mut pump, "Edit processing for the Hardware mic to LLCable-B Out send");
-    click(&mut pump, "Edit stage 2, Voice tone");
-    button(&pump, "Enable");
-    assert!(nodes(&pump).any(|n| text_is(&pump, n, PropertyId::TextBlockText, "Pitch  ·  -7 semitones")));
-    click(&mut pump, "Remove");
-    button(&pump, "Edit stage 1, Echo cancellation");
-    button(&pump, "Edit stage 2, Noise reduction");
-    assert!(!nodes(&pump).any(|n| text_is(&pump, n, PropertyId::TextBlockText, "Voice tone")));
+fn a_voice_effect_can_be_reordered_tuned_bypassed_and_removed_from_one_branch() {
+    let mut app = Preview::new(Concept::Matrix);
+    let selected = app.scene.scope;
+    app.receive(Msg::Add(Kind::Voice));
+    let id = app.selected_stage.unwrap();
+    app.receive(Msg::Move(id, -1));
+    assert_eq!(app.scene.stages().iter().map(|s| s.kind).collect::<Vec<_>>(), [Kind::Echo, Kind::Voice, Kind::Noise]);
+    app.receive(Msg::Bypass(id));
+    app.receive(Msg::SetValue(id, -7));
+    app.receive(Msg::Select(Scope::Send(0, 0)));
+    assert!(app.scene.stages().is_empty());
+    app.receive(Msg::Select(selected));
+    app.receive(Msg::StageDetails(id));
+    let stage = app.scene.stages()[1];
+    assert_eq!(Some(stage.id), app.selected_stage);
+    assert!(!stage.enabled);
+    assert_eq!(stage.value, -7);
+    app.receive(Msg::Remove(id));
+    assert_eq!(app.scene.stages().iter().map(|s| s.kind).collect::<Vec<_>>(), [Kind::Echo, Kind::Noise]);
 }

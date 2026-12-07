@@ -60,7 +60,7 @@ pub(super) fn matrix(app: &Preview, cx: &ViewContext<Preview>) -> View {
         .rows([GridLength::Auto; SOURCES.len() + 2])
         .column_spacing(5.0)
         .row_spacing(9.0)
-        .keyed_children(cells.into_iter().enumerate());
+        .children(cells);
 
     let mut branches = Vec::new();
     for (s, source) in SOURCES.iter().enumerate() {
@@ -76,7 +76,7 @@ pub(super) fn matrix(app: &Preview, cx: &ViewContext<Preview>) -> View {
                 .columns([GridLength::STAR, GridLength::Auto])
                 .column_spacing(8.0)
                 .children((TextBlock::new().text(name).font_size(14.0), small(mark).grid_column(1)));
-            branches.push((
+            branches.push(keyed(
                 (s * DESTS.len() + d) as u64,
                 Button::new()
                     .style(if selected { ButtonStyle::Default } else { ButtonStyle::Subtle })
@@ -89,15 +89,15 @@ pub(super) fn matrix(app: &Preview, cx: &ViewContext<Preview>) -> View {
             ));
         }
     }
-    let sends = if branches.is_empty() {
+    let sends: View = if branches.is_empty() {
         muted("Turn on a send to edit its effects.").into()
     } else {
-        StackPanel::new().spacing(3.0).keyed_children(branches)
+        StackPanel::new().spacing(3.0).keyed_children(branches).into()
     };
     column(vec![
         heading("Routing table").into(),
         muted("Switch on a send to connect a source. Sources in the same destination column are mixed.").into(),
-        card(table),
+        card(table.into()),
         card(column(vec![heading("Send effects").into(), sends])),
     ])
 }

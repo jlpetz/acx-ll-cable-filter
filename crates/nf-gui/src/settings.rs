@@ -599,8 +599,8 @@ impl SaverHandle {
         }
     }
 
-    pub fn errors(&self) -> Arc<SaveErrors> {
-        Arc::clone(&self.errors)
+    pub fn errors(&self) -> &SaveErrors {
+        &self.errors
     }
 }
 

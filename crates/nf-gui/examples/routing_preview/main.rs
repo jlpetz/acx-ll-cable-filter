@@ -171,7 +171,7 @@ impl Preview {
             .into_iter()
             .map(|(choice, label)| action(label, cx.callback(move |()| Msg::Concept(choice)), self.concept == choice))
             .collect());
-        column(vec![title_row, navigation, muted("For example, play into LLCable-C In and record from LLCable-A Out.").into()])
+        column(vec![title_row.into(), navigation, muted("For example, play into LLCable-C In and record from LLCable-A Out.").into()])
     }
 
     fn routing(&self, cx: &ViewContext<Self>) -> View {
@@ -195,7 +195,7 @@ impl Preview {
             .on_click(cx.callback(|()| Msg::SendOptions))
             .content(TextBlock::new().text(action_label).text_wrapping(TextWrapping::Wrap));
         if !self.send_options {
-            return button;
+            return button.into();
         }
         let choice_ids: Vec<_> = choices.iter().map(|(tap, _)| *tap).collect();
         let sender = cx.sender();
@@ -205,19 +205,19 @@ impl Preview {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .on_selection_changed(move |index: Option<usize>| {
                 if let Some(&tap) = index.and_then(|i| choice_ids.get(i)) {
-                    sender.send(Msg::SetTap(s, d, tap));
+                    let _ = sender.send(Msg::SetTap(s, d, tap));
                 }
             })
-            .slot(ComboBoxSlot::Header, "Take audio from");
+            .header("Take audio from");
         let gain = Slider::new()
             .minimum(-48.0)
             .maximum(12.0)
             .value(f64::from(send.gain_db))
             .step_frequency(1.0)
             .on_value_changed(cx.callback(move |v: f64| Msg::SendGain(s, d, v.round() as i32)))
-            .slot(SliderSlot::Header, format!("Gain into {}   ·   {:+} dB", DESTS[d], send.gain_db));
+            .header(format!("Gain into {}   ·   {:+} dB", DESTS[d], send.gain_db));
         let key = format!("{s}-{d}-{:?}", choices);
-        card(column(vec![button, View::keyed_fragment([(key, picker)]), gain]))
+        card(column(vec![button.into(), Grid::new().keyed_children([keyed(key, picker)]).into(), gain.into()]))
     }
 
     fn inspector(&self, cx: &ViewContext<Self>) -> View {
@@ -230,7 +230,7 @@ impl Preview {
         } else {
             "▸  Reuse this pipeline"
         });
-        items.push(copy);
+        items.push(copy.into());
         if self.stack_actions {
             let mut buttons = vec![action("Copy stages", cx.callback(|()| Msg::SaveStack), false)];
             if let Some((from, _)) = &self.saved_stack {
@@ -259,7 +259,7 @@ impl Component for Preview {
         cx.window_title("ACX-LL-Cable · Routing design preview");
         cx.window_visuals(
             WindowVisuals::new()
-                .backdrop(WindowBackdrop::Mica)
+                .backdrop(SystemBackdrop::Mica)
                 .theme(WindowTheme::System)
                 .client_size(960.0, 660.0)
                 .constraints(WindowConstraints { min_width: Some(510.0), min_height: Some(400.0), ..Default::default() }),
@@ -271,14 +271,18 @@ impl Component for Preview {
             let switch = action(back, cx.callback(move |()| Msg::ShowPane(target)), false);
             column(vec![switch, if self.editor_pane { self.inspector(cx) } else { self.routing(cx) }])
         } else {
-            Grid::new().columns([GridLength::Star(1.3), GridLength::STAR]).column_spacing(22.0).children((
-                Border::new().vertical_alignment(VerticalAlignment::Top).content(self.routing(cx)),
-                Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Top).content(self.inspector(cx)),
-            ))
+            Grid::new()
+                .columns([GridLength::Star(1.3), GridLength::STAR])
+                .column_spacing(22.0)
+                .children((
+                    Border::new().vertical_alignment(VerticalAlignment::Top).content(self.routing(cx)),
+                    Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Top).content(self.inspector(cx)),
+                ))
+                .into()
         };
         let layout =
             StackPanel::new().margin(Thickness::xy(22.0, 16.0)).max_width(1150.0).spacing(18.0).children((self.header(cx), content));
-        ScrollViewer::new().vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(layout)
+        ScrollViewer::new().vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(layout).into()
     }
 }
 
@@ -290,11 +294,11 @@ fn meter(level: f64) -> View {
             } else {
                 Color::argb(65, 128, 128, 128)
             };
-            (n as usize, Border::new().grid_column(n).height(5.0).corner_radius(1.0).background(colour))
+            keyed(n as usize, Border::new().grid_column(n).height(5.0).corner_radius(1.0).background(colour))
         });
         Grid::new().columns([GridLength::STAR; 14]).column_spacing(1.0).keyed_children(cells)
     };
-    StackPanel::new().spacing(2.0).children((strip(level), strip((level - 0.10).max(0.0))))
+    StackPanel::new().spacing(2.0).children((strip(level), strip((level - 0.10).max(0.0)))).into()
 }
 
 fn main() {

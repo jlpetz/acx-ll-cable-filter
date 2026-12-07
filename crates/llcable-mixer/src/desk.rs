@@ -14,10 +14,10 @@ use crate::patch::bundled::Bundled;
 use crate::patch::{Destination, Inventory, Kind, Source, Stage, Theme};
 use crate::window::{Edit, EffectsCheck, Mixer, Msg, Page, Scope, StageEdit, recording_ports};
 
-fn title(label: impl Into<String>, size: f64) -> View {
+fn title(label: impl AsRef<str>, size: f64) -> View {
     TextBlock::new().text(label).font_size(size).font_weight(FontWeight::SEMI_BOLD).text_wrapping(TextWrapping::Wrap).into()
 }
-fn caption(label: impl Into<String>) -> View {
+fn caption(label: impl AsRef<str>) -> View {
     TextBlock::new().text(label).font_size(12.0).opacity(0.82).text_wrapping(TextWrapping::Wrap).into()
 }
 fn issue(text: impl Into<String>) -> View {
@@ -34,6 +34,7 @@ fn issue(text: impl Into<String>) -> View {
                 .font_weight(FontWeight::SEMI_BOLD)
                 .text_wrapping(TextWrapping::Wrap),
         )
+        .into()
 }
 fn feedback(message: &Result<String, String>) -> View {
     match message {
@@ -42,10 +43,10 @@ fn feedback(message: &Result<String, String>) -> View {
     }
 }
 fn row(items: Vec<View>) -> View {
-    StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).keyed_children(items.into_iter().enumerate())
+    StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children(items).into()
 }
 fn col(items: Vec<View>) -> View {
-    StackPanel::new().spacing(6.0).keyed_children(items.into_iter().enumerate())
+    StackPanel::new().spacing(6.0).children(items).into()
 }
 fn card(body: View) -> View {
     Border::new()
@@ -55,6 +56,7 @@ fn card(body: View) -> View {
         .border_brush(ThemeBrush::CardStroke)
         .padding(9.0)
         .content(body)
+        .into()
 }
 fn button(cx: &ViewContext<Mixer>, name: impl Into<String>, accent: bool, enabled: bool, action: impl Fn() -> Msg + 'static) -> View {
     Button::new()
@@ -62,12 +64,14 @@ fn button(cx: &ViewContext<Mixer>, name: impl Into<String>, accent: bool, enable
         .style(if accent { ButtonStyle::Accent } else { ButtonStyle::Default })
         .on_click(cx.callback(move |()| action()))
         .content(name.into())
+        .into()
 }
 fn right(left: View, right: View) -> View {
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .column_spacing(6.0)
         .children((left, Border::new().grid_column(1).content(right)))
+        .into()
 }
 fn slider(cx: &ViewContext<Mixer>, label: String, value: i16, min: i16, max: i16, action: impl Fn(i16) -> Msg + 'static) -> View {
     let sender = cx.sender();
@@ -79,10 +83,11 @@ fn slider(cx: &ViewContext<Mixer>, label: String, value: i16, min: i16, max: i16
         .on_value_changed(move |v: f64| {
             let n = v.round() as i16;
             if n != value {
-                sender.send(action(n));
+                let _ = sender.send(action(n));
             }
         })
-        .slot(SliderSlot::Header, label)
+        .header(label)
+        .into()
 }
 fn input_level<'a>(app: &'a Mixer, id: &str) -> Option<&'a Level> {
     app.channels.inputs.iter().position(|s| s == id).and_then(|i| app.status.as_ref()?.inputs.get(i)).or_else(|| {
@@ -109,14 +114,14 @@ fn feed_state(app: &Mixer, id: &str) -> FeedState {
     if offline == Some(&true) { FeedState::Offline } else { FeedState::Active }
 }
 
-fn meter(app: &Mixer, label: &str, level: Option<&Level>, channels: u16) -> View {
-    let Some(level) = level else { return View::empty() };
+fn meter(app: &Mixer, label: &str, level: Option<&Level>, channels: u16) -> Option<View> {
+    let level = level?;
     let mode = match app.settings.meter_mode {
         MeterMode::Auto if !app.settings.roomy => MeterMode::Mono,
         m => m,
     };
     let db = level.peak.map(|x| 20.0 * x.log10());
-    mixer_meter::strip(label, &db[..if channels == 1 { 1 } else { 2 }], mode, app.settings.palette)
+    Some(mixer_meter::strip(label, &db[..if channels == 1 { 1 } else { 2 }], mode, app.settings.palette))
 }
 fn appearance(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     let mut palettes = Vec::new();
@@ -157,10 +162,8 @@ fn cable_controls(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         .is_on(app.monitor.enabled())
         .automation_name("Monitor cables")
         .on_toggled(cx.callback(Msg::Monitor))
-        .slots([
-            SlotView::new(ToggleSwitchSlot::OnContent, "Monitor cables"),
-            SlotView::new(ToggleSwitchSlot::OffContent, "Monitor cables"),
-        ])
+        .on_content("Monitor cables")
+        .off_content("Monitor cables")
         .tooltip("Read each cable’s driver counters once a second while this panel is open.");
     let reset = button(cx, "Reset cable counters", false, app.monitor.enabled() && app.monitor.can_reset(), || Msg::ResetCableCounters)
         .tooltip("Start counting losses from zero in this panel. The driver keeps its totals.");
@@ -176,7 +179,6 @@ fn cable_controls(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
 fn windows_effects_result(check: &EffectsCheck) -> View {
     let reports = match check {
         EffectsCheck::Checking => return caption("Checking Windows capture effects…"),
-        EffectsCheck::Unavailable => return issue("Couldn't schedule the Windows effects check. Try again."),
         EffectsCheck::Complete(reports) => reports,
     };
     let mut rows = vec![title("Windows capture effects · last check", 14.0)];
@@ -332,10 +334,11 @@ fn axis_slider(name: &str, value: f64, minimum: f64, enabled: bool, edit: Callba
         .value(percent)
         .on_value_changed(move |v: f64| {
             if v != percent {
-                let _ = edit.call(v / 100.0);
+                edit.call(v / 100.0);
             }
         })
-        .slot(SliderSlot::Header, format!("{name} · {percent:.0}%"))
+        .header(format!("{name} · {percent:.0}%"))
+        .into()
 }
 
 fn clap_controls(app: &Mixer, cx: &ViewContext<Mixer>, scope: &Scope, i: usize, s: &Stage) -> View {
@@ -376,11 +379,11 @@ fn clap_controls(app: &Mixer, cx: &ViewContext<Mixer>, scope: &Scope, i: usize, 
                         && v.is_finite()
                         && v != value
                     {
-                        sender.send(Msg::Edit(Edit::Stage(scope.clone(), StageEdit::Param(i, id, v))));
+                        let _ = sender.send(Msg::Edit(Edit::Stage(scope.clone(), StageEdit::Param(i, id, v))));
                     }
                 })
-                .slot(NumberBoxSlot::Header, param.name.as_str());
-            controls.push(field);
+                .header(param.name.as_str());
+            controls.push(field.into());
         }
     } else {
         for effect in Bundled::ALL {
@@ -457,14 +460,18 @@ fn stage_stack(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, scope: &Sc
                     if choice != selected
                         && let Some(key) = choice.and_then(|j| ids.get(j))
                     {
-                        send.send(Msg::Edit(Edit::Stage(target.clone(), StageEdit::Key(i, key.clone()))));
+                        let _ = send.send(Msg::Edit(Edit::Stage(target.clone(), StageEdit::Key(i, key.clone()))));
                     }
                 })
-                .slot(ComboBoxSlot::Header, if s.kind == Kind::Aec { "Playback reference" } else { "Duck when this source is active" });
-            controls.push(View::keyed_fragment([(
-                format!("{:?}-{i}-{:?}", s.kind, inv.sources.iter().map(|s| &s.id).collect::<Vec<_>>()),
-                picker,
-            )]));
+                .header(if s.kind == Kind::Aec { "Playback reference" } else { "Duck when this source is active" });
+            controls.push(
+                Grid::new()
+                    .keyed_children([keyed(
+                        format!("{:?}-{i}-{:?}", s.kind, inv.sources.iter().map(|s| &s.id).collect::<Vec<_>>()),
+                        picker,
+                    )])
+                    .into(),
+            );
         }
         if s.kind == Kind::AutoGain {
             controls
@@ -486,11 +493,12 @@ fn stage_stack(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, scope: &Sc
         .items_source(Kind::ALL.iter().map(|k| k.title()))
         .on_selection_changed(move |choice: Option<usize>| {
             if let Some(kind) = choice.and_then(|i| Kind::ALL.get(i)) {
-                send.send(Msg::Edit(Edit::Stage(target.clone(), StageEdit::Add(*kind))));
+                let _ = send.send(Msg::Edit(Edit::Stage(target.clone(), StageEdit::Add(*kind))));
             }
         })
-        .slot(ComboBoxSlot::Header, "Add effect");
-    items.push(View::keyed_fragment([(format!("add-{}-{}", stages.len(), app.choosing), add)]));
+        .automation_name("Add effect")
+        .header("Add effect");
+    items.push(Grid::new().keyed_children([keyed(format!("add-{}-{}", stages.len(), app.choosing), add)]).into());
     col(items)
 }
 
@@ -503,7 +511,8 @@ fn source(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, c: &Destination
     let toggle = button(cx, if active { "Connected" } else { "Connect" }, active, !app.busy && !c.receives_itself(s), move || {
         Msg::Edit(Edit::Send(dest.clone(), key.clone()))
     });
-    let mut body = vec![right(title(&s.label, 15.0), toggle), meter(app, &s.label, input_level(app, &s.id), s.channels)];
+    let mut body = vec![right(title(&s.label, 15.0), toggle)];
+    body.extend(meter(app, &s.label, input_level(app, &s.id), s.channels));
     if c.receives_itself(s) {
         body.push(caption(format!("Connecting this source to {name} would create a feedback loop.")));
     }
@@ -556,11 +565,11 @@ fn source(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>, c: &Destination
                 .selected_index(Some(chosen))
                 .on_selection_changed(move |choice: Option<usize>| {
                     if let Some(i) = choice.filter(|&i| i != chosen && i <= last) {
-                        sender.send(Msg::Edit(Edit::Tap(id.clone(), k.clone(), (i < last).then_some(i))));
+                        let _ = sender.send(Msg::Edit(Edit::Tap(id.clone(), k.clone(), (i < last).then_some(i))));
                     }
                 })
-                .slot(ComboBoxSlot::Header, "Take this send from");
-            body.push(View::keyed_fragment([(labels.join("\0"), picker)]));
+                .header("Take this send from");
+            body.push(Grid::new().keyed_children([keyed(labels.join("\0"), picker)]).into());
         }
         if app.scope.as_ref() == Some(&branch) {
             body.push(stage_stack(app, inv, cx, &branch, &send.effects));
@@ -595,17 +604,19 @@ fn mixer(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                     if selected != i
                         && let Some(name) = i.and_then(|i| choices.get(i))
                     {
-                        sender.send(Msg::PresetName(name.clone()));
+                        let _ = sender.send(Msg::PresetName(name.clone()));
                     }
                 })
-                .slot(ComboBoxSlot::Header, "Choose preset");
-            controls.push(View::keyed_fragment([(names.join("\0"), list)]));
+                .header("Choose preset");
+            controls.push(Grid::new().keyed_children([keyed(names.join("\0"), list)]).into());
         }
         controls.push(
             TextBox::new()
                 .text(app.preset_name.as_str())
-                .on_text_changed(cx.callback(Msg::PresetName))
-                .slot(TextBoxSlot::Header, "Preset name"),
+                .automation_name("Preset name")
+                .on_text_changed(cx.callback(|name: std::rc::Rc<str>| Msg::PresetName(name.to_string())))
+                .header("Preset name")
+                .into(),
         );
         controls.push(row(vec![
             button(cx, if selected.is_some() { "Replace" } else { "Save" }, false, !app.preset_name.trim().is_empty(), || Msg::SavePreset),
@@ -630,14 +641,16 @@ fn mixer(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
         };
         let context = cx.sender();
         let context_id = id.clone();
+        let mut face_content = vec![title(&name, 16.0), status];
+        face_content.extend(meter(app, &name, output_level(app, &id), 2));
         let face = Border::new()
             .background(Color::transparent())
             .on_pointer_pressed(move |p: PointerEventInfo| {
                 if p.is_right_button_pressed {
-                    context.send(Msg::InspectCable(context_id.clone()));
+                    let _ = context.send(Msg::InspectCable(context_id.clone()));
                 }
             })
-            .content(col(vec![title(&name, 16.0), status, meter(app, &name, output_level(app, &id), 2)]));
+            .content(col(face_content));
         let choose = id.clone();
         left.push(
             Button::new()
@@ -695,10 +708,10 @@ fn mixer(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                             if let Some(&(mode, _)) = choice.and_then(|i| modes.get(i))
                                 && mode != alignment
                             {
-                                sender.send(Msg::Edit(Edit::AlignInputs(dest.clone(), mode)));
+                                let _ = sender.send(Msg::Edit(Edit::AlignInputs(dest.clone(), mode)));
                             }
                         })
-                        .slot(ComboBoxSlot::Header, "Align effect delays")
+                        .header("Align effect delays")
                         .tooltip(
                             "Automatic lines up copies of the same source. On matches reported effect delays even for different inputs. \
                              Off adds no delay.",
@@ -743,16 +756,17 @@ fn mixer(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
         .columns([GridLength::Star(0.85), GridLength::Star(1.3)])
         .column_spacing(16.0)
         .children((col(left), Border::new().grid_column(1).content(col(right_pane))))
+        .into()
 }
 
 fn wiring(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
     let mut cells = vec![caption("Sources ↓   Outputs →")];
     for (i, out) in inv.outputs.iter().enumerate() {
-        cells.push(Border::new().grid_column(i as i32 + 1).content(title(&out.name, 13.0)));
+        cells.push(Border::new().grid_column(i as i32 + 1).content(title(&out.name, 13.0)).into());
     }
     for (j, source) in inv.sources.iter().enumerate() {
         let r = j as i32 + 1;
-        cells.push(Border::new().grid_row(r).content(title(&source.label, 13.0)));
+        cells.push(Border::new().grid_row(r).content(title(&source.label, 13.0)).into());
         for (i, out) in inv.outputs.iter().enumerate() {
             let active = app.settings.mixes.get(&out.id).is_some_and(|m| m.sends.iter().any(|v| v.source == source.id));
             let (id, key) = (out.id.clone(), source.id.clone());
@@ -764,7 +778,7 @@ fn wiring(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                 .on_click(cx.callback(move |()| Msg::Edit(Edit::Send(id.clone(), key.clone()))))
                 .content(if active { "On" } else { "Off" })
                 .tooltip(label);
-            cells.push(Border::new().grid_row(r).grid_column(i as i32 + 1).content(switch));
+            cells.push(Border::new().grid_row(r).grid_column(i as i32 + 1).content(switch).into());
         }
     }
     let columns = std::iter::once(GridLength::Pixel(168.0)).chain(inv.outputs.iter().map(|_| GridLength::Pixel(105.0)));
@@ -773,7 +787,7 @@ fn wiring(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
         .rows(vec![GridLength::Auto; inv.sources.len() + 1])
         .row_spacing(4.0)
         .column_spacing(4.0)
-        .keyed_children(cells.into_iter().enumerate());
+        .children(cells);
     col(vec![
         title("Signal wiring", 22.0),
         crate::graph::view(app, inv, cx),
@@ -781,12 +795,13 @@ fn wiring(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
         ScrollViewer::new()
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-            .content(matrix),
+            .content(matrix)
+            .into(),
     ])
 }
 
 fn device_discovery_status(app: &Mixer) -> View {
-    if app.refreshing { caption("Finding audio devices…") } else { View::empty() }
+    if app.refreshing { caption("Finding audio devices…") } else { Grid::new().into() }
 }
 
 pub fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
@@ -855,4 +870,5 @@ pub fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         .row_spacing(if app.settings.roomy { 18.0 } else { 10.0 })
         .margin(if app.settings.roomy { 20.0 } else { 12.0 })
         .children((col(header), ScrollViewer::new().grid_row(1).vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(page)))
+        .into()
 }

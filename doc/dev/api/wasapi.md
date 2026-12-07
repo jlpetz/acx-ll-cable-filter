@@ -91,7 +91,7 @@ pub fn deinitialize()                // src/api.rs:83  CoUninitialize()
 - **Apartment rule from the crate docs:** "An `IMMDevice` is neither agile nor marshalable, so it has to
   be used on the apartment it was created on, and the interfaces activated from it inherit that
   restriction" (`src/api.rs:713-716`).
-- **The GUI (windows-reactor) pulls in `windows-core 0.100.0`** (`Cargo.lock`), and those types are
+- **The GUI (windows-reactor) pulls in `windows-core 0.101.0`** (`Cargo.lock`), and those types are
   distinct from the 0.62.2 ones. Pass plain Rust data to the GUI, never windows types.
 
 ### Send/Sync (auto traits; the crate has no `unsafe impl Send/Sync`, by grep of `src/`)

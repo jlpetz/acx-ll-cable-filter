@@ -1,8 +1,8 @@
 # GUI spec (nf-gui, v0)
 
-A windows-reactor 0.100.0 window (patterns: `TMR-APP/crates/tmr-gui`, and
-`doc/dev/api/windows-reactor.md`). Single process for v0: closing the window exits. The owner said
-minimise for now; the tray comes later (TODO #15, #16).
+The legacy window and shipping mixer use windows-reactor 0.101. The original design below used 0.100 and follows the patterns from
+`TMR-APP/crates/tmr-gui`. Closing the legacy window exits its process. The owner chose minimise for v0, with tray support tracked separately
+(TODO #15, #16). [Framework and testing notes](../todo/25-reactor-upgrade.md)
 
 ## V2 mixer prototype
 

@@ -1,5 +1,7 @@
 # windows-reactor 0.100.0: API reference for noise-filter
 
+The shipping GUIs now use 0.101. See the [port notes](../../todo/25-reactor-upgrade.md) for the changed controls, runtime and UI tests. This file records the earlier API.
+
 Written 2026-10-26 from the crate source and TMR's use of it. Nothing was compiled or run, so the
 code below has not been through `cargo check`. Path prefixes:
 

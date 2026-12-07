@@ -59,10 +59,11 @@ fn choice<T: Copy + PartialEq + 'static, const N: usize>(
             if let Some(&(value, _)) = selection.and_then(|i| choices.get(i))
                 && value != current
             {
-                sender.send(Msg::Appearance(change(value)));
+                let _ = sender.send(Msg::Appearance(change(value)));
             }
         })
-        .slot(RadioButtonsSlot::Header, label)
+        .header(label)
+        .into()
 }
 
 pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
@@ -77,7 +78,7 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     let compact = ToggleSwitch::new()
         .is_on(prefs.compact)
         .on_toggled(cx.callback(move |compact| Msg::Appearance(Appearance { compact, ..prefs })))
-        .slot(ToggleSwitchSlot::Header, "Compact spacing");
+        .header("Compact spacing");
     let channels = choice(
         cx,
         "Meter display",
@@ -99,18 +100,24 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         .horizontal_alignment(HorizontalAlignment::Left)
         .on_click(cx.callback(move |()| Msg::ShowChannels(!expanded)))
         .content(if expanded { "Collapse channel detail" } else { "Show all 16 channels" });
-    let example = StackPanel::new().spacing(6.0).children((
-        TextBlock::new().text("16-channel meter example").font_weight(FontWeight::SEMI_BOLD),
+    let mut items = vec![
+        TextBlock::new().text("16-channel meter example").font_weight(FontWeight::SEMI_BOLD).into(),
         meters::strip("16-channel example", &peaks, prefs.meter_mode(), prefs.palette),
-        show_channels,
-        if expanded { meters::channel_detail("16-channel example", &peaks, prefs.palette) } else { View::empty() },
-    ));
-    StackPanel::new().spacing(if prefs.compact { 8.0 } else { 14.0 }).children((
-        theme,
-        compact,
-        channels,
-        palette,
-        TextBlock::new().text(meters::BAND_LEGEND).font_size(12.0).text_wrapping(TextWrapping::Wrap),
-        Border::new().padding(10.0).background(ThemeBrush::CardBackground).corner_radius(6.0).content(example),
-    ))
+        show_channels.into(),
+    ];
+    if expanded {
+        items.push(meters::channel_detail("16-channel example", &peaks, prefs.palette));
+    }
+    let example = StackPanel::new().spacing(6.0).children(items);
+    StackPanel::new()
+        .spacing(if prefs.compact { 8.0 } else { 14.0 })
+        .children((
+            theme,
+            compact,
+            channels,
+            palette,
+            TextBlock::new().text(meters::BAND_LEGEND).font_size(12.0).text_wrapping(TextWrapping::Wrap),
+            Border::new().padding(10.0).background(ThemeBrush::CardBackground).corner_radius(6.0).content(example),
+        ))
+        .into()
 }

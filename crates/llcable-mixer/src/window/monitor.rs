@@ -112,19 +112,16 @@ impl CableMonitor {
         let ids: Vec<_> = inv.cables.iter().map(|c| c.id).collect();
         let delay = self.next_read.map_or(Duration::ZERO, |due| due.saturating_duration_since(Instant::now()));
         let generation = self.generation;
-        self.pending = Some(cx.spawn_background_with_rejection(
-            move |cancel| {
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
-                let samples = ids
-                    .into_iter()
-                    .take_while(|_| !cancel.is_cancelled())
-                    .map(|id| (id, llcable_control::diagnostics(id).map_err(|e| e.to_string())));
-                Msg::CableSamples(generation, samples.collect())
-            },
-            Msg::CableSamples(generation, vec![]),
-        ));
+        self.pending = Some(cx.spawn_background(move |cancel| {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let samples = ids
+                .into_iter()
+                .take_while(|_| !cancel.is_cancelled())
+                .map(|id| (id, llcable_control::diagnostics(id).map_err(|e| e.to_string())));
+            Msg::CableSamples(generation, samples.collect())
+        }));
     }
 
     pub(super) fn received(&mut self, generation: u64, samples: Samples) {

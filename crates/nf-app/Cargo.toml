@@ -3,7 +3,8 @@ name = "nf-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# The settings window links windows-reactor 0.101.
+rust-version = "1.95"
 publish.workspace = true
 # `cargo run` opens the app, not the console launcher.
 default-run = "noise-filter"

@@ -13,11 +13,11 @@ pub(super) fn small(label: &str) -> TextBlock {
 }
 
 pub(super) fn row(items: Vec<View>) -> View {
-    StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).keyed_children(items.into_iter().enumerate())
+    StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children(items).into()
 }
 
 pub(super) fn column(items: Vec<View>) -> View {
-    StackPanel::new().spacing(8.0).keyed_children(items.into_iter().enumerate())
+    StackPanel::new().spacing(8.0).children(items).into()
 }
 
 pub(super) fn card(body: View) -> View {
@@ -28,8 +28,9 @@ pub(super) fn card(body: View) -> View {
         .border_thickness(1.0)
         .corner_radius(8.0)
         .content(body)
+        .into()
 }
 
 pub(super) fn action(label: &str, callback: Callback<()>, accent: bool) -> View {
-    Button::new().style(if accent { ButtonStyle::Accent } else { ButtonStyle::Default }).on_click(callback).content(label)
+    Button::new().style(if accent { ButtonStyle::Accent } else { ButtonStyle::Default }).on_click(callback).content(label).into()
 }

@@ -3,7 +3,7 @@ use windows_reactor::*;
 
 use super::{DESTS, Kind, Mixer, Msg, SOURCES, Scope, Stage, model_level};
 
-fn text(value: impl Into<String>) -> TextBlock {
+fn text(value: impl AsRef<str>) -> TextBlock {
     TextBlock::new().text(value).text_wrapping(TextWrapping::Wrap)
 }
 
@@ -11,11 +11,12 @@ fn section(title: &str) -> TextBlock {
     text(title).font_size(16.0).font_weight(FontWeight::SEMI_BOLD)
 }
 
-fn reading(label: &str, value: impl Into<String>) -> View {
+fn reading(label: &str, value: impl AsRef<str>) -> View {
     Grid::new()
         .columns([GridLength::Star(0.9), GridLength::Star(1.3)])
         .column_spacing(12.0)
         .children((text(label).opacity(0.78), text(value).grid_column(1)))
+        .into()
 }
 
 fn peak_label(levels: &[f32]) -> String {
@@ -89,7 +90,7 @@ impl StageReading {
         let detail = StackPanel::new()
             .spacing(2.0)
             .children((text(format!("{}  ·  {name}", scope.title())).font_weight(FontWeight::SEMI_BOLD), text(status).font_size(12.0)));
-        Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(8.0).children((detail, edit))
+        Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(8.0).children((detail, edit)).into()
     }
 }
 
@@ -101,11 +102,11 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         .selected_index(Some(d))
         .on_selection_changed(move |i: Option<usize>| {
             if let Some(next) = i.filter(|&next| next < DESTS.len() && next != d) {
-                sender.send(Msg::Output(next));
+                let _ = sender.send(Msg::Output(next));
             }
         })
         .automation_name("Inspect output")
-        .slot(ComboBoxSlot::Header, "Inspect output");
+        .header("Inspect output");
     let tools = Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
         Border::new().horizontal_alignment(HorizontalAlignment::Left).content(choose_output),
         Button::new()
@@ -162,13 +163,10 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         text("To trace a timing glitch from the CLI, noise-filter run --flight saves triggered traces in the flight folder beside the log.")
             .font_size(12.0).is_text_selection_enabled(true),
     ));
-    StackPanel::new().spacing(14.0).children((
-        tools,
-        StackPanel::new().spacing(4.0).keyed_children(signal.into_iter().enumerate()),
-        StackPanel::new().spacing(5.0).keyed_children(stages.into_iter().enumerate()),
-        marker,
-        live,
-    ))
+    StackPanel::new()
+        .spacing(14.0)
+        .children((tools, StackPanel::new().spacing(4.0).children(signal), StackPanel::new().spacing(5.0).children(stages), marker, live))
+        .into()
 }
 
 #[cfg(test)]

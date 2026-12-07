@@ -2,8 +2,8 @@ mod monitor;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use llcable_audio::{RouteConfig, RouteStatus, Session};
@@ -65,6 +65,8 @@ pub enum Msg {
     InspectCable(String),
     WireSource(Option<String>),
     WireDrag(Option<(f64, f64)>),
+    WireLost(u64),
+    ExpireWire(u64),
     Connect(String, String),
     WireRack(Scope, String),
     Edit(Edit),
@@ -90,7 +92,7 @@ pub enum Msg {
     Stop,
     CableEnabled(CableId, bool),
     Prepared(u64, Box<Result<patch::Plan, String>>),
-    RouteChanged(u64, Arc<Mutex<RouteChange>>),
+    RouteChanged(u64, Box<RouteChange>),
     Stopped,
     Authorize,
     Authorized(Result<(), String>),
@@ -100,20 +102,19 @@ pub enum Msg {
     ChoosePlugin(Scope, usize, Option<Bundled>),
     Chosen(Scope, usize, Result<Option<Box<Plugin>>, String>),
     Width(f64),
+    Minimized(bool),
 }
 
 pub enum EffectsCheck {
     Checking,
     Complete(Vec<(String, std::io::Result<CaptureEffects>)>),
-    Unavailable,
 }
 
 pub fn recording_ports(cable: &CableInfo) -> impl Iterator<Item = &Port> {
     cable.ports.iter().filter(|p| p.active && p.role != EndpointKind::Speakers)
 }
 
-// Reactor can reject delivery after a background job has already run. Both completion and rejection take the same result,
-// including the previous route if the executor rejected the job before it ran.
+// The background job owns any displaced route until the UI accepts its result.
 pub struct RouteChange<S = Arc<Session>> {
     hot: bool,
     previous: Option<S>,
@@ -173,6 +174,8 @@ pub struct Mixer {
     pub send_detail: Option<String>,
     pub wire_source: Option<String>,
     pub wire_drag: Option<(f64, f64)>,
+    pub wire_gesture: std::rc::Rc<crate::graph::WireGesture>,
+    wire_timeout: Option<ComponentTimer>,
     pub busy: bool,
     pub refreshing: bool,
     pub granting: bool,
@@ -185,7 +188,8 @@ pub struct Mixer {
     pub measuring: Option<(CableId, Arc<AtomicBool>)>,
     pub measured: Option<(CableId, Result<String, String>)>,
     pub width: f64,
-    route_clock: Option<ComponentTask>,
+    minimized: bool,
+    route_clock: Option<ComponentTimer>,
 }
 
 impl Mixer {
@@ -228,10 +232,7 @@ impl Mixer {
             // Even the same cable ID can have new Windows recording endpoints after a reinstall.
             self.effects_generation = self.effects_generation.wrapping_add(1);
             self.effects_checks.clear();
-            cx.spawn_background_with_rejection(
-                |_| Msg::Discovered(Inventory::read()),
-                Msg::Discovered(Err("The device list is busy. Refresh to try again.".into())),
-            );
+            cx.spawn_background(|_| Msg::Discovered(Inventory::read()));
         }
     }
 
@@ -246,22 +247,16 @@ impl Mixer {
         }
         self.effects_checks.insert(id, EffectsCheck::Checking);
         let generation = self.effects_generation;
-        cx.spawn_background_with_rejection(
-            move |_| {
-                let results = ports.into_iter().map(|(name, endpoint)| (name, llcable_control::capture_effects(&endpoint))).collect();
-                Msg::WindowsEffectsChecked(id, generation, EffectsCheck::Complete(results))
-            },
-            Msg::WindowsEffectsChecked(id, generation, EffectsCheck::Unavailable),
-        );
+        cx.spawn_background(move |_| {
+            let results = ports.into_iter().map(|(name, endpoint)| (name, llcable_control::capture_effects(&endpoint))).collect();
+            Msg::WindowsEffectsChecked(id, generation, EffectsCheck::Complete(results))
+        });
     }
 
     fn schedule_observations(&mut self, cx: &ComponentContext<Self>) {
-        self.monitor.schedule(self.page == Page::Cables, self.inventory.as_deref(), cx);
-        if !self.busy && self.session.is_some() && self.route_clock.is_none() {
-            self.route_clock = Some(cx.spawn_background(|_| {
-                std::thread::sleep(Duration::from_millis(120));
-                Msg::RouteTick
-            }));
+        self.monitor.schedule(!self.minimized && self.page == Page::Cables, self.inventory.as_deref(), cx);
+        if !self.minimized && !self.busy && self.session.is_some() && self.route_clock.is_none() {
+            self.route_clock = Some(cx.set_timeout(Duration::from_millis(120), Msg::RouteTick));
         }
     }
 
@@ -276,16 +271,13 @@ impl Mixer {
         let settings = self.settings.clone();
         let previous = self.status.as_ref().is_some_and(|s| s.running).then(|| self.channels.clone());
         self.notice = None;
-        cx.spawn_background_with_rejection(
-            move |_| {
-                let plan = match previous {
-                    Some(channels) => patch::plan_reusing(&settings, &inv, &channels),
-                    None => patch::plan(&settings, &inv),
-                };
-                Msg::Prepared(generation, Box::new(plan))
-            },
-            Msg::Prepared(generation, Box::new(Err("Couldn't prepare the audio job. Try again.".into()))),
-        );
+        cx.spawn_background(move |_| {
+            let plan = match previous {
+                Some(channels) => patch::plan_reusing(&settings, &inv, &channels),
+                None => patch::plan(&settings, &inv),
+            };
+            Msg::Prepared(generation, Box::new(plan))
+        });
     }
 
     fn apply_plan(&mut self, plan: patch::Plan, cx: &ComponentContext<Self>) {
@@ -293,39 +285,32 @@ impl Mixer {
         // A route can end while its replacement is being prepared. A sparse plan requires the live processors it refers to.
         let rebuild = (!hot && !plan.retained.is_empty()).then(|| (self.settings.clone(), self.inventory.clone()));
         let paused: Vec<_> = plan.config.cables.iter().copied().filter(|&id| self.cable_enabled(id) == Some(false)).collect();
-        let work = Arc::new(Mutex::new(RouteChange::begin(&mut self.session, hot)));
+        let mut change = RouteChange::begin(&mut self.session, hot);
         if !hot {
             self.status = None;
         }
-        let rejected = Msg::RouteChanged(self.generation, work.clone());
         let generation = self.generation;
-        cx.spawn_background_with_rejection(
-            move |cancel| {
-                let plan = match rebuild {
-                    Some((settings, inv)) => {
-                        drop(plan);
-                        inv.as_deref()
-                            .ok_or_else(|| "Refresh audio devices before starting the route.".into())
-                            .and_then(|i| patch::plan(&settings, i))
-                    }
-                    None => Ok(plan),
-                };
-                {
-                    let mut change = work.lock().unwrap();
-                    match plan {
-                        Ok(plan) if !cancel.is_cancelled() => change.run(
-                            plan,
-                            |s, config, retained| s.reconfigure_retaining(config, retained),
-                            |config| Session::start_with_paused(config, llcable_effects::prepare_voice_thread, &paused).map(Arc::new),
-                        ),
-                        Err(e) => change.result = Some(Err(e)),
-                        Ok(_) => change.result = Some(Err("The audio update was cancelled.".into())),
-                    }
+        cx.spawn_background(move |cancel| {
+            let plan = match rebuild {
+                Some((settings, inv)) => {
+                    drop(plan);
+                    inv.as_deref()
+                        .ok_or_else(|| "Refresh audio devices before starting the route.".into())
+                        .and_then(|i| patch::plan(&settings, i))
                 }
-                Msg::RouteChanged(generation, work)
-            },
-            rejected,
-        );
+                None => Ok(plan),
+            };
+            match plan {
+                Ok(plan) if !cancel.is_cancelled() => change.run(
+                    plan,
+                    |s, config, retained| s.reconfigure_retaining(config, retained),
+                    |config| Session::start_with_paused(config, llcable_effects::prepare_voice_thread, &paused).map(Arc::new),
+                ),
+                Err(e) => change.result = Some(Err(e)),
+                Ok(_) => change.result = Some(Err("The audio update was cancelled.".into())),
+            }
+            Msg::RouteChanged(generation, Box::new(change))
+        });
     }
 
     fn edit(&mut self, change: Edit) {
@@ -491,25 +476,48 @@ impl Component for Mixer {
             send_detail: None,
             wire_source: None,
             wire_drag: None,
+            wire_gesture: Default::default(),
+            wire_timeout: None,
             choosing: false,
             measuring: None,
             measured: None,
             presets_open: false,
             preset_name: String::new(),
             width: 1000.0,
+            minimized: false,
             route_clock: None,
         };
+        nf_gui::observe_minimized(cx, Msg::Minimized);
         app.refresh(cx);
         app
     }
 
     fn update(&mut self, msg: Msg, cx: &ComponentContext<Self>) {
         match msg {
+            Msg::Minimized(value) => {
+                self.minimized = value;
+                if value {
+                    self.route_clock = None;
+                }
+            }
             Msg::WireSource(source) => {
                 self.wire_source = source;
                 self.wire_drag = None;
             }
             Msg::WireDrag(point) => self.wire_drag = point,
+            Msg::WireLost(serial) => {
+                if self.wire_gesture.current(serial) {
+                    self.wire_drag = None;
+                    // WinUI can notify loss before the corresponding release. A genuine loss disarms the next dispatcher turn.
+                    self.wire_timeout = Some(cx.set_timeout(Duration::ZERO, Msg::ExpireWire(serial)));
+                }
+            }
+            Msg::ExpireWire(serial) => {
+                if self.wire_gesture.current(serial) {
+                    self.wire_gesture.clear();
+                }
+                self.wire_timeout = None;
+            }
             Msg::Connect(out, key) => {
                 if self.inventory.as_deref().is_some_and(|inv| {
                     inv.outputs
@@ -532,6 +540,7 @@ impl Component for Mixer {
                 self.scope = Some(scope);
             }
             Msg::Page(page) => {
+                self.wire_gesture.clear();
                 self.page = page;
                 self.scope = None;
                 self.wire_drag = None;
@@ -596,44 +605,41 @@ impl Component for Mixer {
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.measuring = Some((id, cancel.clone()));
                 self.measured = None;
-                cx.spawn_background_with_rejection(
-                    move |_| {
-                        match llcable_control::diagnostics(id) {
-                            Ok(d) if d.attached => {
-                                return Msg::Measured(id, Err("Stop this cable’s direct feed before measuring latency.".into()));
-                            }
-                            Err(e) => return Msg::Measured(id, Err(format!("Could not check the cable before measuring latency: {e}"))),
-                            Ok(_) => {}
+                cx.spawn_background(move |_| {
+                    match llcable_control::diagnostics(id) {
+                        Ok(d) if d.attached => {
+                            return Msg::Measured(id, Err("Stop this cable’s direct feed before measuring latency.".into()));
                         }
-                        let result = match cable_latency_test(&CableLatencyRequest {
-                            probe_device,
-                            capture_device,
-                            repetitions: 3,
-                            cancel: Some(&cancel),
-                        }) {
-                            Ok(r) if r.valid == 0 => Err(format!(
-                                "No latency result (0 of {} sweeps matched). {} {}",
-                                r.repetitions,
-                                r.conditions,
-                                r.warnings.join(" ")
-                            )),
-                            Ok(r) => Ok(format!(
-                                "{} of {} sweeps matched · Median {:.2} ms · Spread {:.2} ms · {} {}",
-                                r.valid,
-                                r.repetitions,
-                                r.cable_ms_median,
-                                r.cable_ms_spread,
-                                r.conditions,
-                                r.warnings.join(" ")
-                            )),
-                            // CableLatencyRequest documents this cancellation response. Keep a concurrent device failure visible.
-                            Err(e) if cancel.load(Ordering::Relaxed) && e.0 == "The test was cancelled." => Ok(e.0),
-                            Err(e) => Err(e.0),
-                        };
-                        Msg::Measured(id, result)
-                    },
-                    Msg::Measured(id, Err("The latency job is busy. Try again.".into())),
-                );
+                        Err(e) => return Msg::Measured(id, Err(format!("Could not check the cable before measuring latency: {e}"))),
+                        Ok(_) => {}
+                    }
+                    let result = match cable_latency_test(&CableLatencyRequest {
+                        probe_device,
+                        capture_device,
+                        repetitions: 3,
+                        cancel: Some(&cancel),
+                    }) {
+                        Ok(r) if r.valid == 0 => Err(format!(
+                            "No latency result (0 of {} sweeps matched). {} {}",
+                            r.repetitions,
+                            r.conditions,
+                            r.warnings.join(" ")
+                        )),
+                        Ok(r) => Ok(format!(
+                            "{} of {} sweeps matched · Median {:.2} ms · Spread {:.2} ms · {} {}",
+                            r.valid,
+                            r.repetitions,
+                            r.cable_ms_median,
+                            r.cable_ms_spread,
+                            r.conditions,
+                            r.warnings.join(" ")
+                        )),
+                        // CableLatencyRequest documents this cancellation response. Keep a concurrent device failure visible.
+                        Err(e) if cancel.load(Ordering::Relaxed) && e.0 == "The test was cancelled." => Ok(e.0),
+                        Err(e) => Err(e.0),
+                    };
+                    Msg::Measured(id, result)
+                });
             }
             Msg::Measure(_) => {}
             Msg::CancelMeasurement => {
@@ -684,13 +690,10 @@ impl Component for Mixer {
                     self.busy = true;
                     self.status = None;
                     self.generation = self.generation.wrapping_add(1);
-                    cx.spawn_background_with_rejection(
-                        move |_| {
-                            drop(session);
-                            Msg::Stopped
-                        },
-                        Msg::Stopped,
-                    );
+                    cx.spawn_background(move |_| {
+                        drop(session);
+                        Msg::Stopped
+                    });
                 }
             }
             Msg::Stop => {}
@@ -702,9 +705,9 @@ impl Component for Mixer {
                 Ok(plan) => self.apply_plan(plan, cx),
             },
             Msg::Prepared(_, _) => {}
-            Msg::RouteChanged(gen_id, work) if gen_id == self.generation => {
+            Msg::RouteChanged(gen_id, mut work) if gen_id == self.generation => {
                 self.busy = false;
-                match work.lock().unwrap().finish(&mut self.session, &mut self.channels) {
+                match work.finish(&mut self.session, &mut self.channels) {
                     Ok(()) => self.saved_patch = Some(self.settings.clone()),
                     Err(e) => {
                         self.notice = Some(Err(e));
@@ -725,10 +728,13 @@ impl Component for Mixer {
             }
             Msg::Authorize if !self.granting && !self.elevated => {
                 self.granting = true;
-                cx.spawn_background_with_rejection(
-                    |_| Msg::Authorized(llcable_control::authorize().map_err(|e| e.to_string())),
-                    Msg::Authorized(Err("Couldn't request access.".into())),
-                );
+                cx.spawn_background(|cancel| {
+                    Msg::Authorized(if cancel.is_cancelled() {
+                        Err("Authorization cancelled".into())
+                    } else {
+                        llcable_control::authorize().map_err(|e| e.to_string())
+                    })
+                });
             }
             Msg::Authorize => {}
             Msg::Authorized(result) => {
@@ -739,6 +745,7 @@ impl Component for Mixer {
                 self.route_clock = None;
                 // A worker can commit the new destination order before RouteChanged installs its matching labels.
                 if !self.busy
+                    && !self.minimized
                     && let Some(session) = &self.session
                 {
                     self.status = Some(session.snapshot());
@@ -749,23 +756,22 @@ impl Component for Mixer {
             Msg::ChoosePlugin(scope, slot, bundled) if !self.busy && !self.choosing => {
                 self.choosing = true;
                 let owner = nf_gui::effect_picker::owner();
-                let fallback = scope.clone();
-                cx.spawn_background_with_rejection(
-                    move |_| {
-                        let result = match bundled {
-                            Some(effect) => effect.inspect().map(|p| Some(Box::new(p))),
-                            None => nf_gui::effect_picker::choose(owner).and_then(|path| {
-                                path.map(|path| {
-                                    let info = llcable_effects::inspect_clap(&path, None)?;
-                                    Ok(Box::new(Plugin { path, info, params: Default::default() }))
-                                })
-                                .transpose()
-                            }),
-                        };
-                        Msg::Chosen(scope, slot, result)
-                    },
-                    Msg::Chosen(fallback, slot, Err("Could not inspect the plug-in. Try again.".into())),
-                );
+                cx.spawn_background(move |cancel| {
+                    if cancel.is_cancelled() {
+                        return Msg::Chosen(scope, slot, Ok(None));
+                    }
+                    let result = match bundled {
+                        Some(effect) => effect.inspect().map(|p| Some(Box::new(p))),
+                        None => nf_gui::effect_picker::choose(owner).and_then(|path| {
+                            path.map(|path| {
+                                let info = llcable_effects::inspect_clap(&path, None)?;
+                                Ok(Box::new(Plugin { path, info, params: Default::default() }))
+                            })
+                            .transpose()
+                        }),
+                    };
+                    Msg::Chosen(scope, slot, result)
+                });
             }
             Msg::ChoosePlugin(..) => {}
             Msg::Chosen(scope, i, result) => {
@@ -785,7 +791,7 @@ impl Component for Mixer {
         cx.window_title("LLCable · Control panel & mixer");
         cx.window_visuals(
             WindowVisuals::new()
-                .backdrop(WindowBackdrop::Mica)
+                .backdrop(SystemBackdrop::Mica)
                 .theme(match self.settings.theme {
                     Theme::System => WindowTheme::System,
                     Theme::Light => WindowTheme::Light,

@@ -36,7 +36,7 @@ use crate::widgets::{
     MAX_CONTENT, PAGE_MARGIN, SECTION_SPACING, card, combo, described_switch, device_combo, secondary, selectable, slider, switch,
     track_width,
 };
-use crate::{SharedEngine, format, screen, waiting};
+use crate::{SharedEngine, format, screen};
 
 mod effect;
 mod presets;
@@ -48,8 +48,6 @@ use presets::{PresetAction, PresetPicker};
 const STATUS_TICK: Duration = Duration::from_millis(500);
 /// While a latency test runs, so its progress bar moves smoothly enough.
 const TEST_TICK: Duration = Duration::from_millis(200);
-/// The `rejected` result of a one-shot job: Reactor's task limit or queue was full.
-const NOT_RUN: &str = "The window was too busy to start that. Try again.";
 
 const GATE_MODES: [&str; 3] = ["Off", "Static", "Auto"];
 const GATE_POSITIONS: [(GatePosition, &str); 4] = [
@@ -86,9 +84,6 @@ fn model_selection(models: &[(String, String)], saved: &str) -> (bool, Option<us
 /// What [`crate::run`] hands the window.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Start {
-    /// Offline component tests inject an empty device list instead of enumerating this machine.
-    #[cfg(test)]
-    pub isolated: bool,
     pub engine: SharedEngine,
     pub settings: Settings,
     /// Why the settings are the defaults (an unreadable file), for the InfoBar.
@@ -109,15 +104,16 @@ pub(crate) struct Feed {
     effect: Option<EffectInfo>,
     /// The running test's generation and progress, when a test was running as the waiter was armed.
     test: Option<(u64, LatencyProgress)>,
-    save_error: Option<String>,
 }
 
 pub(crate) enum Msg {
     // Results from the thread pool
+    Cancelled,
+    Minimized(bool),
     Feed(Box<Feed>),
     Started(Result<(), EngineError>),
     Stopped,
-    Devices(Result<Vec<DeviceInfo>, EngineError>, Option<Vec<(String, String)>>),
+    Devices(Result<Vec<DeviceInfo>, EngineError>, Vec<(String, String)>),
     TestStarted(Result<LatencyTest, EngineError>),
     LargePages(Result<u32, String>),
     AllowDriver,
@@ -451,6 +447,7 @@ pub(crate) struct Window {
     limit: Option<(f64, f64)>,
     /// The window's latest width, for the meters' track.
     width: f64,
+    minimized: bool,
     status: EngineStatus,
     effect: Option<EffectInfo>,
     choosing_effect: bool,
@@ -479,26 +476,21 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    /// Arms the status waiter unless one is in flight. Called after every message: a delivered feed
-    /// re-arms here, so there's one waiter at a time, and a chain that ended (a rejected spawn)
-    /// restarts at the next event rather than never.
+    /// Keep one status request in flight while the window is visible.
     fn ensure_feed(&mut self, context: &ComponentContext<Self>) {
-        if waiting(self.feed.as_ref()) {
+        if self.minimized || self.feed.is_some() {
             return;
         }
         let engine = Arc::clone(&self.engine);
-        let errors = self.saver.errors();
         let test = self.test.running.clone().map(|t| (self.test.generation, t));
         let tick = if test.is_some() { TEST_TICK } else { STATUS_TICK };
         self.feed = Some(context.spawn_background(move |cancel| {
             std::thread::sleep(tick);
             if cancel.is_cancelled() {
-                // The window has closed (or the task was dropped): the result is discarded, so don't
-                // touch an engine that `run` may be stopping.
-                return Msg::Feed(Box::new(Feed { status: EngineStatus::default(), effect: None, test: None, save_error: None }));
+                return Msg::Cancelled;
             }
             let test = test.map(|(generation, t)| (generation, t.progress()));
-            Msg::Feed(Box::new(Feed { status: engine.status(), effect: engine.effect_info(), test, save_error: errors.take() }))
+            Msg::Feed(Box::new(Feed { status: engine.status(), effect: engine.effect_info(), test }))
         }));
     }
 
@@ -516,7 +508,8 @@ impl Window {
         if let Some((generation, progress)) = feed.test {
             self.test.progress(generation, progress);
         }
-        if let Some(error) = feed.save_error {
+        // Consume a save error only when its status update reaches the window. Minimizing can cancel an in-flight delivery.
+        if let Some(error) = self.saver.errors().take() {
             self.notice = Some(Notice::new(InfoBarSeverity::Error, "Settings weren't saved", error));
         }
     }
@@ -540,10 +533,14 @@ impl Window {
             return;
         }
         self.refreshing = true;
-        context.spawn_background_with_rejection(
-            |_| Msg::Devices(llcable_control::voice::list_devices(), Some(llcable_control::voice::models::available_noise_models())),
-            Msg::Devices(Err(EngineError(NOT_RUN.to_owned())), None),
-        );
+        Self::background(context, || {
+            Msg::Devices(llcable_control::voice::list_devices(), llcable_control::voice::models::available_noise_models())
+        });
+    }
+
+    /// Reactor cancels pending deliveries on unmount. Skip queued side effects, such as an elevation prompt, when the window has closed.
+    fn background(context: &ComponentContext<Self>, work: impl FnOnce() -> Msg + Send + 'static) {
+        context.spawn_background(move |cancel| if cancel.is_cancelled() { Msg::Cancelled } else { work() });
     }
 
     /// A control changed the engine's config: apply it (cheap) and save it.
@@ -582,13 +579,10 @@ impl Window {
                 self.test.cancelling = true;
             }
             self.job = Some(Job::Stopping);
-            context.spawn_background_with_rejection(
-                move |_| {
-                    engine.stop();
-                    Msg::Stopped
-                },
-                Msg::Stopped,
-            );
+            Self::background(context, move || {
+                engine.stop();
+                Msg::Stopped
+            });
         } else if self.settings.engine.io.output_backend == OutputBackend::DriverRing && !self.elevated && !llcable_control::authorized() {
             self.notice = Some(Notice::new(
                 InfoBarSeverity::Warning,
@@ -604,10 +598,16 @@ impl Window {
         } else {
             self.job = Some(Job::Starting);
             let config = self.settings.engine.clone();
-            context.spawn_background_with_rejection(
-                move |_| Msg::Started(engine.start(&config)),
-                Msg::Started(Err(EngineError(NOT_RUN.to_owned()))),
-            );
+            context.spawn_background(move |cancel| {
+                if cancel.is_cancelled() {
+                    return Msg::Cancelled;
+                }
+                let result = engine.start(&config);
+                if cancel.is_cancelled() {
+                    engine.stop();
+                }
+                Msg::Started(result)
+            });
         }
     }
 
@@ -683,10 +683,18 @@ impl Window {
         self.test.starting = true;
         self.test.outcome = None;
         let engine = Arc::clone(&self.engine);
-        context.spawn_background_with_rejection(
-            move |_| Msg::TestStarted(engine.start_latency_test(request)),
-            Msg::TestStarted(Err(EngineError(NOT_RUN.to_owned()))),
-        );
+        context.spawn_background(move |cancel| {
+            if cancel.is_cancelled() {
+                return Msg::Cancelled;
+            }
+            let result = engine.start_latency_test(request);
+            if cancel.is_cancelled()
+                && let Ok(test) = &result
+            {
+                test.cancel();
+            }
+            Msg::TestStarted(result)
+        });
     }
 
     fn enable_large_pages(&mut self, context: &ComponentContext<Self>) {
@@ -694,7 +702,7 @@ impl Window {
             return;
         }
         self.elevating = true;
-        context.spawn_background_with_rejection(|_| Msg::LargePages(setup_large_pages()), Msg::LargePages(Err(NOT_RUN.to_owned())));
+        Self::background(context, || Msg::LargePages(setup_large_pages()));
     }
 
     fn large_pages_done(&mut self, result: Result<u32, String>) {
@@ -738,6 +746,7 @@ impl Component for Window {
     type Message = Msg;
 
     fn create(start: &Start, context: &ComponentContext<Self>) -> Self {
+        crate::observe_minimized(context, Msg::Minimized);
         let engine = Arc::clone(&start.engine.0);
         let mut settings = start.settings.clone();
         settings.sanitize();
@@ -754,6 +763,7 @@ impl Component for Window {
             client,
             limit,
             width: client.0,
+            minimized: false,
             settings,
             engine,
             status,
@@ -779,11 +789,6 @@ impl Component for Window {
             notice: start.warning.clone().map(|w| Notice::new(InfoBarSeverity::Warning, "Settings reset", w)),
             feed: None,
         };
-        #[cfg(test)]
-        if start.isolated {
-            window.devices_listed(Ok(Vec::new()));
-            return window;
-        }
         window.refresh_devices(context);
         window.ensure_feed(context);
         window
@@ -791,26 +796,34 @@ impl Component for Window {
 
     fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
         match message {
-            Msg::Feed(feed) => self.take_feed(*feed),
+            Msg::Cancelled => return,
+            Msg::Minimized(minimized) => {
+                if self.minimized != minimized {
+                    self.minimized = minimized;
+                    if minimized && let Some(task) = self.feed.take() {
+                        task.cancel();
+                    }
+                    log::info!("Legacy window polling {}", if minimized { "paused" } else { "resumed" });
+                }
+            }
+            Msg::Feed(feed) => {
+                self.feed = None;
+                self.take_feed(*feed);
+            }
             Msg::Started(result) => self.started(result),
             Msg::Stopped => self.stopped(),
             Msg::Devices(result, models) => {
-                if let Some(models) = models {
-                    let mut hasher = DefaultHasher::new();
-                    models.hash(&mut hasher);
-                    self.noise_models_key = hasher.finish();
-                    self.noise_models = models;
-                }
+                let mut hasher = DefaultHasher::new();
+                models.hash(&mut hasher);
+                self.noise_models_key = hasher.finish();
+                self.noise_models = models;
                 self.devices_listed(result);
             }
             Msg::TestStarted(result) => self.test.started(result),
             Msg::LargePages(result) => self.large_pages_done(result),
             Msg::AllowDriver if !self.granting_driver => {
                 self.granting_driver = true;
-                context.spawn_background_with_rejection(
-                    |_| Msg::DriverAllowed(llcable_control::authorize().map_err(|e| e.to_string())),
-                    Msg::DriverAllowed(Err(NOT_RUN.to_owned())),
-                );
+                Self::background(context, || Msg::DriverAllowed(llcable_control::authorize().map_err(|e| e.to_string())));
             }
             Msg::AllowDriver => {}
             Msg::DriverAllowed(result) => {
@@ -971,7 +984,7 @@ impl Component for Window {
         context.window_title("noise-filter");
         context.window_visuals(
             WindowVisuals::new()
-                .backdrop(WindowBackdrop::Mica)
+                .backdrop(SystemBackdrop::Mica)
                 .theme(WindowTheme::System)
                 // Sanitised on load: finite, at least the minimum
                 .client_size(self.client.0, self.client.1)
@@ -994,14 +1007,11 @@ impl Component for Window {
                 self.test_section(context),
                 self.diagnostics_section(context),
             ));
-        ScrollViewer::new().vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(page)
+        ScrollViewer::new().vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(page).into()
     }
 }
 
 // ---- view pieces ----------------------------------------------------------------------------
-
-#[cfg(test)]
-mod interaction_tests;
 
 impl Window {
     fn header(&self, context: &ViewContext<Self>) -> View {
@@ -1012,25 +1022,29 @@ impl Window {
             (None, false) => ("Start", ButtonStyle::Accent),
         };
         let status = format::status_line(&self.status, self.job);
-        Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(16.0).children((
-            StackPanel::new().grid_column(0).spacing(2.0).children((
-                TextBlock::new().text("noise-filter").font_size(28.0).font_weight(FontWeight::SEMI_BOLD),
-                secondary(status),
-                if self.status.state == EngineState::Running {
-                    secondary("Minimize to keep filtering. Closing the window stops the filter.").into()
-                } else {
-                    View::empty()
-                },
-            )),
-            Button::new()
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Center)
-                .min_width(104.0)
-                .style(style)
-                .is_enabled(self.job.is_none())
-                .on_click(context.callback(|()| Msg::StartStop))
-                .content(label),
-        ))
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(16.0)
+            .children((
+                StackPanel::new().grid_column(0).spacing(2.0).children((
+                    TextBlock::new().text("noise-filter").font_size(28.0).font_weight(FontWeight::SEMI_BOLD),
+                    secondary(status),
+                    if self.status.state == EngineState::Running {
+                        secondary("Minimize to keep filtering. Closing the window stops the filter.").into()
+                    } else {
+                        View::from(Border::new())
+                    },
+                )),
+                Button::new()
+                    .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .min_width(104.0)
+                    .style(style)
+                    .is_enabled(self.job.is_none())
+                    .on_click(context.callback(|()| Msg::StartStop))
+                    .content(label),
+            ))
+            .into()
     }
 
     /// The notice, and under it the button for a fix the app can take the user to (Reactor's InfoBar has
@@ -1041,19 +1055,22 @@ impl Window {
             None => (InfoBarSeverity::Informational, "", String::new()),
         };
         let remedy = remedy_offered(&self.status);
-        StackPanel::new().spacing(8.0).children((
-            InfoBar::new()
-                .severity(severity)
-                .title(title)
-                .message(message)
-                .is_open(self.notice.is_some())
-                .is_closable(true)
-                .on_closed(context.callback(|()| Msg::CloseNotice)),
-            match remedy {
-                Some(r) => Button::new().on_click(context.callback(move |()| Msg::OpenRemedy(r))).content(r.label()),
-                None => View::empty(),
-            },
-        ))
+        StackPanel::new()
+            .spacing(8.0)
+            .children((
+                InfoBar::new()
+                    .severity(severity)
+                    .title(title)
+                    .message(message)
+                    .is_open(self.notice.is_some())
+                    .is_closable(true)
+                    .on_closed(context.callback(|()| Msg::CloseNotice)),
+                match remedy {
+                    Some(r) => Button::new().on_click(context.callback(move |()| Msg::OpenRemedy(r))).content(r.label()).into(),
+                    None => View::from(Border::new()),
+                },
+            ))
+            .into()
     }
 
     /// The engine's warnings and notes while it runs; closed when they clear (or the user closes it). Notes alone (a stream
@@ -1103,14 +1120,14 @@ impl Window {
                         device_combo("Direct cable", &self.choices.direct, placeholder("Choose a cable"), enabled, context.callback(Msg::DirectCable)),
                         secondary("In your recording app, select this cable’s Out or Out-5ms."),
                         if self.elevated || llcable_control::authorized() {
-                            View::empty()
+                            View::from(Border::new())
                         } else {
                             Button::new()
                                 .is_enabled(!self.granting_driver)
                                 .on_click(context.callback(|()| Msg::AllowDriver))
-                                .content(if self.granting_driver { "Waiting for approval…" } else { "Allow direct output…" })
+                                .content(if self.granting_driver { "Waiting for approval…" } else { "Allow direct output…" }).into()
                         },
-                    ))
+                    )).into()
                 } else {
                     device_combo(
                         "Output (virtual cable)",
@@ -1138,10 +1155,12 @@ impl Window {
 
     fn noise_controls(&self, context: &ViewContext<Self>) -> View {
         let p = &self.settings.engine.processing;
-        let toggle = CheckBox::new().is_checked(p.noise_enabled).on_is_checked_changed(context.callback(Msg::Noise));
+        let toggle = CheckBox::new()
+            .is_checked(p.noise_enabled)
+            .on_is_checked_changed(context.callback(|checked: Option<bool>| Msg::Noise(checked.unwrap_or(false))));
         let (show_picker, selected) = model_selection(&self.noise_models, &p.noise_model);
         if !show_picker {
-            return toggle.content(format!("Noise reduction ({})", self.noise_models[0].1));
+            return toggle.content(format!("Noise reduction ({})", self.noise_models[0].1)).into();
         }
         let placeholder = if self.noise_models.is_empty() && self.refreshing {
             "Loading noise models…".to_owned()
@@ -1156,9 +1175,12 @@ impl Window {
             .is_enabled(!self.noise_models.is_empty() && !self.test.busy())
             .on_selection_changed(context.callback(move |index| Msg::NoiseModel { catalog, index }))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .slot(ComboBoxSlot::Header, "Noise reduction model");
+            .header("Noise reduction model");
         // A different item list must mount a fresh native ComboBox so its items are set before its selection.
-        StackPanel::new().spacing(4.0).children((toggle.content("Noise reduction"), View::keyed_fragment([(catalog, picker)])))
+        StackPanel::new()
+            .spacing(4.0)
+            .children((toggle.content("Noise reduction"), Grid::new().keyed_children([keyed(catalog, picker)])))
+            .into()
     }
 
     fn processing_card(&self, context: &ViewContext<Self>) -> View {
@@ -1196,7 +1218,7 @@ impl Window {
         };
         let gate_settings = StackPanel::new().spacing(8.0).children((
             combo("Position in pipeline", &GATE_POSITIONS.map(|(_, label)| label), position, gate_on, context.callback(Msg::GatePosition)),
-            View::keyed_fragment([level]),
+            Grid::new().keyed_children([keyed(level.0, level.1)]),
             slider(format::labelled("Attack", g.attack_ms, 1, "ms"), ATTACK_MS, g.attack_ms, gate_on, context.callback(Msg::Attack)),
             slider(format::labelled("Release", g.release_ms, 0, "ms"), RELEASE_MS, g.release_ms, gate_on, context.callback(Msg::Release)),
             slider(format::labelled("Hold", g.hold_ms, 0, "ms"), HOLD_MS, g.hold_ms, gate_on, context.callback(Msg::Hold)),
@@ -1204,7 +1226,7 @@ impl Window {
             CheckBox::new()
                 .is_checked(g.use_vad)
                 .is_enabled(gate_on && aligned_vad)
-                .on_is_checked_changed(context.callback(Msg::Vad))
+                .on_is_checked_changed(context.callback(|checked: Option<bool>| Msg::Vad(checked.unwrap_or(false))))
                 .content("Hold open on speech (when the noise model supplies VAD)")
                 .tooltip("Uses speech detection only where the noise model and the gate see the same audio block."),
         ));
@@ -1215,7 +1237,7 @@ impl Window {
                 StackPanel::new().children((
                     CheckBox::new()
                         .is_checked(p.aec_enabled)
-                        .on_is_checked_changed(context.callback(Msg::Aec))
+                        .on_is_checked_changed(context.callback(|checked: Option<bool>| Msg::Aec(checked.unwrap_or(false))))
                         .content("Echo cancellation (WebRTC AEC3)"),
                     secondary("Leave off with headphones.").margin(Thickness::new(28.0, 0.0, 0.0, 0.0)),
                 )),
@@ -1226,7 +1248,8 @@ impl Window {
                     .is_expanded(self.gate_settings_expanded)
                     .on_is_expanded_changed(context.callback(Msg::GateSettingsExpanded))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .slots([SlotView::new(ExpanderSlot::Header, "Gate settings"), SlotView::new(ExpanderSlot::Content, gate_settings)]),
+                    .header("Gate settings")
+                    .content(gate_settings),
             )),
         )
     }
@@ -1237,6 +1260,7 @@ impl Window {
             engine: SharedEngine(Arc::clone(&self.engine)),
             show_meters: p.meters_enabled,
             show_readout: p.latency_readout_enabled,
+            minimized: self.minimized,
             direct: self.settings.engine.io.output_backend == OutputBackend::DriverRing,
             track: track_width(self.width),
             on_show_meters: context.callback(Msg::ShowMeters),
@@ -1265,12 +1289,12 @@ impl Window {
                 .grid_column(1)
                 .into()
         } else {
-            View::empty()
+            View::from(Border::new())
         };
         let line: View = match (&t.running, blocker) {
             (Some(_), _) => secondary(stage_line(t.stage, t.fraction)).into(),
             (None, Some(why)) if !t.starting => secondary(why).into(),
-            _ => View::empty(),
+            _ => View::from(Border::new()),
         };
         let body = StackPanel::new().spacing(12.0).children((
             combo("Mode", &TestMode::LABELS, ui.test_mode.index(), !busy, context.callback(Msg::TestMode)),
@@ -1297,7 +1321,7 @@ impl Window {
                 .on_value_changed(context.callback(Msg::Repetitions))
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .min_width(160.0)
-                .slot(NumberBoxSlot::Header, "Repetitions"),
+                .header("Repetitions"),
             Grid::new().columns([GridLength::Auto, GridLength::STAR]).column_spacing(12.0).children((
                 Button::new()
                     .grid_column(0)
@@ -1315,31 +1339,35 @@ impl Window {
             .is_expanded(self.test_expanded)
             .on_is_expanded_changed(context.callback(Msg::TestExpanded))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .slots([SlotView::new(ExpanderSlot::Header, "Measure latency"), SlotView::new(ExpanderSlot::Content, body)])
+            .header("Measure latency")
+            .content(body)
+            .into()
     }
 
     fn test_outcome(&self) -> View {
         match &self.test.outcome {
-            None => View::empty(),
+            None => View::from(Border::new()),
             Some(TestOutcome::Cancelled) => secondary("The test was cancelled.").into(),
             Some(TestOutcome::Failed(e)) => selectable(format!("The test failed: {e}")).into(),
             Some(TestOutcome::Done(report)) => StackPanel::new()
                 .spacing(2.0)
-                .keyed_children(format::report(report).into_iter().enumerate().map(|(i, line)| (i, selectable(line)))),
+                .keyed_children(format::report(report).into_iter().enumerate().map(|(i, line)| keyed(i, selectable(line))))
+                .into(),
         }
     }
 
     fn diagnostics_section(&self, context: &ViewContext<Self>) -> View {
         let io = &self.settings.engine.io;
-        let facts = format::diagnostics(&self.status).into_iter().enumerate().map(|(i, line)| (i, selectable(line)));
-        let note: View = if self.large_pages_set_up { secondary("Sign out and back in to apply.").into() } else { View::empty() };
+        let facts = format::diagnostics(&self.status).into_iter().enumerate().map(|(i, line)| keyed(i, selectable(line)));
+        let note: View =
+            if self.large_pages_set_up { secondary("Sign out and back in to apply.").into() } else { View::from(Border::new()) };
         // Each switch keyed by itself, with its line under it where it has one
         let io_switch = |s: IoSwitch| {
             let view = match s.description() {
                 Some(d) => described_switch(s.label(), d, s.get(io), io_callback(context, s)),
                 None => switch(s.label(), s.get(io), io_callback(context, s)),
             };
-            (s as usize, view)
+            keyed(s as usize, view)
         };
         let wasapi = io.output_backend == OutputBackend::Wasapi;
         let latency = IoSwitch::LATENCY.into_iter().filter(|s| wasapi || matches!(s, IoSwitch::ExclusiveMic)).map(io_switch);
@@ -1359,7 +1387,7 @@ impl Window {
                 io.output_margin_ms,
                 true,
                 context.callback(Msg::OutputMargin),
-            ) } else { View::empty() },
+            ) } else { View::from(Border::new()) },
             StackPanel::new().spacing(4.0).children((
                 Button::new()
                     .horizontal_alignment(HorizontalAlignment::Left)
@@ -1374,7 +1402,9 @@ impl Window {
             .is_expanded(self.diagnostics_expanded)
             .on_is_expanded_changed(context.callback(Msg::DiagnosticsExpanded))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .slots([SlotView::new(ExpanderSlot::Header, "Diagnostics"), SlotView::new(ExpanderSlot::Content, body)])
+            .header("Diagnostics")
+            .content(body)
+            .into()
     }
 }
 

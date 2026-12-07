@@ -2,11 +2,9 @@
 use llcable_control::EndpointKind;
 use llcable_control::routing::AlignmentMode;
 use llcable_control::voice::{PlayRecordRequest, PlayTrack, TrackRole, cable_endpoint_selection, play_record};
-use windows_reactor::test::SlotId;
 
 use super::*;
 use crate::patch::{self, Kind, Settings};
-use crate::window::{Mixer, Page};
 
 const IMPULSES: usize = 19;
 const AMPLITUDE: f32 = 0.03125;
@@ -52,46 +50,29 @@ fn align_an_agc_send_without_delaying_the_dry_cable() {
     let file = patch::path().unwrap();
     patch::save(&file, &settings).unwrap();
 
-    let mut panel = mount(View::component::<Mixer>(Page::Mixer));
-    click(&mut panel, "-6 dB · After FX");
-    click(&mut panel, "Send effects");
-    let picker = nodes(&panel)
-        .find(|&n| {
-            panel
-                .runtime()
-                .node(n)
-                .unwrap()
-                .slot(SlotId::ComboBoxHeader)
-                .is_some_and(|header| text_property(&panel, header, PropertyId::TextBlockText) == Some("Add effect"))
-        })
-        .expect("Send rack's Add effect picker");
-    let agc = Kind::ALL.iter().position(|k| *k == Kind::AutoGain).unwrap();
-    dispatch(&mut panel, picker, EventId::ComboBoxSelectionChanged, EventPayload::SelectionIndex(Some(agc)));
-
+    let panel = Panel::launch(true);
+    panel.click("-6 dB · After FX");
+    panel.click("Send effects");
+    panel.select("Add effect", Kind::AutoGain.title());
     let name = format!("Align effect delays for {b_name}");
-    let picker = |p: &Panel| nodes(p).find(|&n| text_property(p, n, PropertyId::AutomationName) == Some(name.as_str())).unwrap();
-    let choose = |p: &mut Panel, i| {
-        let node = picker(p);
-        p.runtime_mut()
-            .record_property_observation(node, PropertyId::ComboBoxSelectedIndex, PropertyValue::SelectionIndex(Some(i)))
-            .unwrap();
-        dispatch(p, node, EventId::ComboBoxSelectionChanged, EventPayload::SelectionIndex(Some(i)));
-        click(p, "Apply changes");
+    let choose = |mode| {
+        panel.select(&name, mode);
+        panel.click("Apply changes");
+        panel.wait_text("Audio running");
     };
-    assert_eq!(
-        panel.runtime().node(picker(&panel)).unwrap().property(PropertyId::ComboBoxSelectedIndex),
-        Some(&PropertyValue::SelectionIndex(Some(0)))
-    );
-    let running = |p: &Panel| nodes(p).any(|n| text_property(p, n, PropertyId::TextBlockText) == Some("Audio running"));
-    let has_delay =
-        |p: &Panel| nodes(p).any(|n| text_property(p, n, PropertyId::TextBlockText) == Some("Applied alignment · 480 frames (10.00 ms)"));
-    click(&mut panel, "Start audio");
-    wait(&mut panel, "automatic alignment", &|p| running(p) && has_delay(p));
+    assert_eq!(panel.selected(&name), "Automatic");
+    let delay = "Applied alignment · 480 frames (10.00 ms)";
+    panel.click("Start audio");
+    panel.wait_text("Audio running");
+    panel.wait_text(delay);
     let automatic = peaks(&player, &out_b);
+    panel.minimise(true);
     let dry = peaks(&player, &out_a);
+    panel.minimise(false);
+    panel.wait_text("Audio running");
 
-    choose(&mut panel, 1);
-    wait(&mut panel, "applied alignment off", &|p| running(p) && !has_delay(p));
+    choose("Off");
+    panel.wait_gone(delay);
     let unaligned = peaks(&player, &out_b);
     assert_eq!(unaligned.len(), 2 * IMPULSES, "expected separate dry and processed impulses: {unaligned:?}");
     for pair in unaligned.as_chunks::<2>().0 {
@@ -99,8 +80,8 @@ fn align_an_agc_send_without_delaying_the_dry_cable() {
         assert!((pair[0].1 - AMPLITUDE).abs() < 0.0001 && pair[1].1 > 0.004);
     }
 
-    choose(&mut panel, 2);
-    wait(&mut panel, "alignment on", &|p| running(p) && has_delay(p));
+    choose("On");
+    panel.wait_text(delay);
     let forced = peaks(&player, &out_b);
     for sums in [&automatic, &forced] {
         assert_eq!((sums.len(), dry.len()), (IMPULSES, IMPULSES), "aligned {sums:?}, dry {dry:?}");
@@ -112,8 +93,8 @@ fn align_an_agc_send_without_delaying_the_dry_cable() {
             assert_eq!(sum.0 - sums[0].0, spacing);
         }
     }
-    click(&mut panel, "Stop audio");
-    wait(&mut panel, "stop", &|p| nodes(p).any(|n| text_property(p, n, PropertyId::TextBlockText) == Some("Audio stopped")));
+    panel.click("Stop audio");
+    panel.wait_text("Audio stopped");
     let saved = patch::load(&file).unwrap();
     assert_eq!(saved.mixes[&b_id].align_inputs, AlignmentMode::On);
     assert_eq!(saved.mixes[&b_id].sends[0].effects[0].kind, Kind::AutoGain);

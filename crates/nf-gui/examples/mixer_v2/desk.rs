@@ -10,7 +10,7 @@ fn title(label: &str, size: f64) -> TextBlock {
     TextBlock::new().text(label).font_size(size).font_weight(FontWeight::SEMI_BOLD).text_wrapping(TextWrapping::Wrap)
 }
 
-fn caption(label: impl Into<String>) -> TextBlock {
+fn caption(label: impl AsRef<str>) -> TextBlock {
     TextBlock::new().text(label).font_size(12.0).opacity(0.80).text_wrapping(TextWrapping::Wrap)
 }
 
@@ -28,7 +28,7 @@ fn destination(app: &Mixer, cx: &ViewContext<Mixer>, d: usize) -> View {
         .background(Color::transparent())
         .on_pointer_pressed(move |event: PointerEventInfo| {
             if event.is_right_button_pressed {
-                secondary.send(Msg::OutputActions(Some(d)));
+                let _ = secondary.send(Msg::OutputActions(Some(d)));
             }
         })
         .content(inner);
@@ -49,27 +49,34 @@ fn destination(app: &Mixer, cx: &ViewContext<Mixer>, d: usize) -> View {
         .content("…")
         .tooltip("Diagnostics and output effects");
     let face = Grid::new().columns([GridLength::STAR, GridLength::Auto]).children((select, more));
-    let actions = if show_actions {
-        StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).margin(Thickness::xy(8.0, 4.0)).children((
-            Button::new()
-                .automation_name(format!("Diagnostics for {}", DESTS[d]))
-                .on_click(cx.callback(move |()| Msg::InspectOutput(d)))
-                .content("Diagnostics"),
-            Button::new()
-                .automation_name(format!("Edit effects after mixing {}", DESTS[d]))
-                .on_click(cx.callback(move |()| Msg::Edit(Scope::Output(d))))
-                .content("Output effects"),
-        ))
-    } else {
-        View::empty()
-    };
+    let mut contents = vec![face.into()];
+    if show_actions {
+        contents.push(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .margin(Thickness::xy(8.0, 4.0))
+                .children((
+                    Button::new()
+                        .automation_name(format!("Diagnostics for {}", DESTS[d]))
+                        .on_click(cx.callback(move |()| Msg::InspectOutput(d)))
+                        .content("Diagnostics"),
+                    Button::new()
+                        .automation_name(format!("Edit effects after mixing {}", DESTS[d]))
+                        .on_click(cx.callback(move |()| Msg::Edit(Scope::Output(d))))
+                        .content("Output effects"),
+                ))
+                .into(),
+        );
+    }
     Border::new()
         .corner_radius(6.0)
         .padding(if app.prefs.compact { 3.0 } else { 6.0 })
         .border_thickness(if selected { 2.0 } else { 1.0 })
         .border_brush(if selected { ThemeBrush::Accent } else { ThemeBrush::CardStroke })
         .background(ThemeBrush::CardBackground)
-        .content(StackPanel::new().children((face, actions)))
+        .content(StackPanel::new().children(contents))
+        .into()
 }
 
 fn source_identity(app: &Mixer, cx: &ViewContext<Mixer>, s: usize) -> View {
@@ -98,9 +105,9 @@ fn source_send(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, d: usize) -> View
         .min_width(54.0)
         .is_checked(send.connected)
         .automation_name(format!("{} to {} send", SOURCES[s], DESTS[d]))
-        .on_is_checked_changed(move |state| {
-            if state != send.connected {
-                sender.send(Msg::ToggleSend(s, d));
+        .on_is_checked_changed(move |state: Option<bool>| {
+            if state.is_some_and(|state| state != send.connected) {
+                let _ = sender.send(Msg::ToggleSend(s, d));
             }
         })
         .content(if send.connected { "On" } else { "Off" })
@@ -128,9 +135,9 @@ fn tap_controls(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, d: usize) -> Vie
         .spacing(4.0)
         .children((make_choice(Tap::Raw, "Original"), make_choice(Tap::End, "After FX")));
     if matches!(send.tap, Tap::Stage(_)) {
-        StackPanel::new().spacing(2.0).children((buttons, caption(app.tap_name(s, d))))
+        StackPanel::new().spacing(2.0).children((buttons, caption(app.tap_name(s, d)))).into()
     } else {
-        buttons
+        buttons.into()
     }
 }
 
@@ -169,6 +176,7 @@ fn source_row(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, d: usize) -> View 
         .corner_radius(6.0)
         .padding(if app.prefs.compact { 3.0 } else { 6.0 })
         .content(row)
+        .into()
 }
 
 fn matrix(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
@@ -199,7 +207,8 @@ fn matrix(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
                     .grid_row(row)
                     .grid_column(d as i32 + 1)
                     .horizontal_alignment(HorizontalAlignment::Center)
-                    .content(source_send(app, cx, s, d)),
+                    .content(source_send(app, cx, s, d))
+                    .into(),
             );
         }
     }
@@ -208,7 +217,8 @@ fn matrix(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         .rows([GridLength::Auto; SOURCES.len() + 1])
         .column_spacing(if tight { 4.0 } else { 9.0 })
         .row_spacing(if tight { 4.0 } else { 9.0 })
-        .keyed_children(cells.into_iter().enumerate())
+        .children(cells)
+        .into()
 }
 
 fn focused(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
@@ -218,9 +228,9 @@ fn focused(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     let mute = ToggleButton::new()
         .is_checked(muted)
         .automation_name(format!("Mute {}", DESTS[d]))
-        .on_is_checked_changed(move |state| {
-            if state != muted {
-                sender.send(Msg::Mute(d));
+        .on_is_checked_changed(move |state: Option<bool>| {
+            if state.is_some_and(|state| state != muted) {
+                let _ = sender.send(Msg::Mute(d));
             }
         })
         .content(if muted { "Unmute" } else { "Mute" });
@@ -231,11 +241,10 @@ fn focused(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     let connected = (0..SOURCES.len()).filter(|&s| app.scene.connected(s, d));
     let rows = StackPanel::new()
         .spacing(if app.prefs.compact { 3.0 } else { 8.0 })
-        .keyed_children(connected.map(|s| (s, source_row(app, cx, s, d))));
+        .keyed_children(connected.map(|s| keyed(s, source_row(app, cx, s, d))));
     let disconnected: Vec<_> = (0..SOURCES.len()).filter(|&s| !app.scene.connected(s, d)).collect();
-    let add = if disconnected.is_empty() {
-        View::empty()
-    } else {
+    let mut contents = vec![prompt.into(), rows.into()];
+    if !disconnected.is_empty() {
         // Lined-up rows keep every source name intact at narrow widths and connect a send in one click.
         let choices = StackPanel::new().spacing(2.0).keyed_children(disconnected.into_iter().map(|s| {
             let add = Button::new()
@@ -244,11 +253,11 @@ fn focused(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
                 .automation_name(format!("Connect {} to {}", SOURCES[s], DESTS[d]))
                 .on_click(cx.callback(move |()| Msg::ConnectSend(s, d)))
                 .content(format!("+  {}", SOURCES[s]));
-            (s, add)
+            keyed(s, add)
         }));
-        StackPanel::new().spacing(3.0).children((caption("Add a source"), choices))
-    };
-    StackPanel::new().spacing(if app.prefs.compact { 6.0 } else { 10.0 }).children((prompt, rows, add))
+        contents.push(StackPanel::new().spacing(3.0).children((caption("Add a source"), choices)).into());
+    }
+    StackPanel::new().spacing(if app.prefs.compact { 6.0 } else { 10.0 }).children(contents).into()
 }
 
 pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
@@ -259,8 +268,10 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         .is_checked(all_sends)
         .automation_name("Show all sends")
         .on_is_checked_changed(move |on| {
-            if all_sends != on {
-                sender.send(Msg::AllSends(on));
+            if let Some(on) = on
+                && all_sends != on
+            {
+                let _ = sender.send(Msg::AllSends(on));
             }
         })
         .content("All sends")
@@ -270,18 +281,22 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         .children((title("Destination mixes", 20.0).vertical_alignment(VerticalAlignment::Center), switch));
     let outputs = StackPanel::new()
         .spacing(if app.prefs.compact { 5.0 } else { 9.0 })
-        .keyed_children((0..DESTS.len()).map(|d| (d, destination(app, cx, d))));
+        .keyed_children((0..DESTS.len()).map(|d| keyed(d, destination(app, cx, d))));
     let upper = StackPanel::new().spacing(if app.prefs.compact { 7.0 } else { 12.0 }).children((header, outputs));
     if !all_sends && !app.focus_open {
-        return upper;
+        return upper.into();
     }
-    let detail =
-        if all_sends { StackPanel::new().spacing(10.0).children((title("All sends", 18.0), matrix(app, cx))) } else { focused(app, cx) };
+    let detail = if all_sends {
+        StackPanel::new().spacing(10.0).children((title("All sends", 18.0), matrix(app, cx))).into()
+    } else {
+        focused(app, cx)
+    };
     if app.width < 750.0 {
-        return StackPanel::new().spacing(16.0).children((upper, detail));
+        return StackPanel::new().spacing(16.0).children((upper, detail)).into();
     }
     Grid::new()
         .columns([GridLength::Star(0.9), GridLength::Star(1.2)])
         .column_spacing(18.0)
         .children((upper, Border::new().grid_column(1).content(detail)))
+        .into()
 }

@@ -60,13 +60,56 @@ fn lane_x(i: usize) -> f64 {
     PITCH * (i as f64 + 0.5)
 }
 
-fn socket(cx: &ViewContext<Mixer>, source: &str, x: f64, outputs: &[(String, f64)], sink_y: f64) -> View {
+/// Only the pointer that captured a source socket can commit a wire. A serial distinguishes successive captures
+/// of the same mouse on the same socket.
+#[derive(Default)]
+pub(crate) struct WireGesture {
+    owner: std::cell::RefCell<Option<(String, u32)>>,
+    serial: std::cell::Cell<u64>,
+}
+
+impl WireGesture {
+    fn press(&self, source: &str, p: PointerEventInfo) -> bool {
+        let active = p.capture_succeeded == Some(true) && p.is_left_button_pressed && !p.is_right_button_pressed;
+        self.serial.set(self.serial.get().wrapping_add(1));
+        *self.owner.borrow_mut() = active.then(|| (source.to_owned(), p.pointer_id));
+        active
+    }
+
+    fn owns(&self, source: &str, pointer: u32) -> bool {
+        self.owner.borrow().as_ref().is_some_and(|(key, id)| key == source && *id == pointer)
+    }
+
+    fn capture(&self, source: &str) -> Option<u64> {
+        self.owner.borrow().as_ref().filter(|(key, _)| key == source).map(|_| self.serial.get())
+    }
+
+    pub(crate) fn current(&self, serial: u64) -> bool {
+        self.serial.get() == serial && self.owner.borrow().is_some()
+    }
+
+    fn finish(&self, source: &str, p: PointerEventInfo) -> bool {
+        if !self.owns(source, p.pointer_id) {
+            return false;
+        }
+        self.clear();
+        !p.is_left_button_pressed && !p.is_right_button_pressed
+    }
+
+    pub(crate) fn clear(&self) {
+        self.owner.borrow_mut().take();
+    }
+}
+
+fn socket(app: &Mixer, cx: &ViewContext<Mixer>, source: &str, x: f64, outputs: &[(String, f64)], sink_y: f64) -> View {
     let y = TOP + NODE - 3.0;
     let left = x - 12.0;
-    let (pressed, moved, released, lost, cancel) = (cx.sender(), cx.sender(), cx.sender(), cx.sender(), cx.sender());
-    let key = source.to_owned();
-    let finish = key.clone();
     let outputs = outputs.to_vec();
+    let key: std::rc::Rc<str> = source.into();
+    let (move_key, end_key, lost_key, cancel_key) = (key.clone(), key.clone(), key.clone(), key.clone());
+    let gesture = &app.wire_gesture;
+    let (press, moved, finish, lost, cancel) = (gesture.clone(), gesture.clone(), gesture.clone(), gesture.clone(), gesture.clone());
+    let (pressed, moving, released, lost_capture, cancelled) = (cx.sender(), cx.sender(), cx.sender(), cx.sender(), cx.sender());
     Border::new()
         .width(24.0)
         .height(24.0)
@@ -76,33 +119,40 @@ fn socket(cx: &ViewContext<Mixer>, source: &str, x: f64, outputs: &[(String, f64
         .capture_pointer_on_press(true)
         .automation_name(format!("Drag socket for {source}"))
         .on_pointer_pressed(move |p: PointerEventInfo| {
-            if p.capture_succeeded && p.is_left_button_pressed {
-                pressed.send(Msg::WireSource(Some(key.clone())));
-                pressed.send(Msg::WireDrag(Some((left + p.x, y + p.y))));
+            if press.press(&key, p) {
+                let _ = pressed.send(Msg::WireSource(Some(key.to_string())));
+                let _ = pressed.send(Msg::WireDrag(Some((left + p.x, y + p.y))));
             }
         })
         .on_pointer_moved(move |p: PointerEventInfo| {
-            if p.is_left_button_pressed {
-                moved.send(Msg::WireDrag(Some((left + p.x, y + p.y))));
+            if p.is_captured && p.is_left_button_pressed && moved.owns(&move_key, p.pointer_id) {
+                let _ = moving.send(Msg::WireDrag(Some((left + p.x, y + p.y))));
             }
         })
         .on_pointer_released(move |p: PointerEventInfo| {
-            let ey = y + p.y;
-            let ex = left + p.x;
-            if (sink_y - 9.0..=sink_y + NODE).contains(&ey)
-                && let Some((out, _)) = outputs.iter().find(|(_, centre)| (ex - centre).abs() <= WIDTH / 2.0)
-            {
-                released.send(Msg::Connect(out.clone(), finish.clone()));
+            if finish.finish(&end_key, p) {
+                let (ex, ey) = (left + p.x, y + p.y);
+                if (sink_y - 9.0..=sink_y + NODE).contains(&ey)
+                    && let Some((out, _)) = outputs.iter().find(|(_, centre)| (ex - centre).abs() <= WIDTH / 2.0)
+                {
+                    let _ = released.send(Msg::Connect(out.clone(), end_key.to_string()));
+                }
+                let _ = released.send(Msg::WireDrag(None));
             }
-            released.send(Msg::WireDrag(None));
         })
         .on_pointer_capture_lost(move || {
-            lost.send(Msg::WireDrag(None));
+            if let Some(serial) = lost.capture(&lost_key) {
+                let _ = lost_capture.send(Msg::WireLost(serial));
+            }
         })
         .on_pointer_canceled(move || {
-            cancel.send(Msg::WireDrag(None));
+            if cancel.capture(&cancel_key).is_some() {
+                cancel.clear();
+                let _ = cancelled.send(Msg::WireDrag(None));
+            }
         })
         .content(Border::new().width(9.0).height(9.0).corner_radius(5.0).background(ThemeBrush::Accent))
+        .into()
 }
 
 pub fn view(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
@@ -172,7 +222,7 @@ pub fn view(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
             selected,
             cx.callback(move |()| Msg::WireSource((!selected).then(|| key.clone()))),
         ));
-        ports.push(socket(cx, &s.id, x, &points, sink_y));
+        ports.push(socket(app, cx, &s.id, x, &points, sink_y));
         if selected && let Some((ex, ey)) = app.wire_drag {
             wire(&mut drag, x, TOP + NODE, ex, ey);
         }
@@ -220,7 +270,7 @@ pub fn view(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
                 .background(Color::transparent())
                 .on_pointer_pressed(move |p: PointerEventInfo| {
                     if p.is_right_button_pressed {
-                        remove.send(Msg::Edit(Edit::Send(output.clone(), k.clone())));
+                        let _ = remove.send(Msg::Edit(Edit::Send(output.clone(), k.clone())));
                     }
                 })
                 .content(TextBlock::new().text(format!("{}  ·  {:+} dB", send.tap_name(shared), send.gain_db)));
@@ -288,11 +338,14 @@ pub fn view(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
         ));
     }
     // Keep the captured socket's native element alive when the temporary drag line appears/disappears.
-    let keys = |tag: &'static str, views: Vec<View>| views.into_iter().enumerate().map(move |(i, v)| (format!("{tag}-{i}"), v));
-    let graph = Canvas::new()
-        .width(width)
-        .height(sink_y + NODE + 4.0)
-        .keyed_children(keys("wire", lines).chain(keys("drag", drag)).chain(keys("node", nodes)).chain(keys("socket", ports)));
+    let height = sink_y + NODE + 4.0;
+    let layer = |views| Canvas::new().width(width).height(height).children(views);
+    let graph = Canvas::new().width(width).height(height).children((
+        layer(lines).is_hit_test_visible(false),
+        layer(drag).is_hit_test_visible(false),
+        layer(nodes),
+        layer(ports),
+    ));
     let available: Vec<_> = inv.sources.iter().map(|s| s.id.clone()).collect();
     let selected = available.iter().position(|s| Some(s) == app.wire_source.as_ref());
     let sender = cx.sender();
@@ -303,18 +356,51 @@ pub fn view(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
             if choice != selected
                 && let Some(s) = choice.and_then(|i| available.get(i))
             {
-                sender.send(Msg::WireSource(Some(s.clone())));
+                let _ = sender.send(Msg::WireSource(Some(s.clone())));
             }
         })
-        .slot(ComboBoxSlot::Header, "Source to connect");
-    StackPanel::new().spacing(5.0).children((
-        TextBlock::new()
-            .text("Drag a source socket to an output, or select both ends. Click a send for its rack. Right-click a send to disconnect.")
-            .text_wrapping(TextWrapping::Wrap),
-        picker,
-        ScrollViewer::new()
-            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
-            .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-            .content(graph),
-    ))
+        .header("Source to connect");
+    StackPanel::new()
+        .spacing(5.0)
+        .children((
+            TextBlock::new()
+                .text(
+                    "Drag a source socket to an output, or select both ends. Click a send for its rack. Right-click a send to disconnect.",
+                )
+                .text_wrapping(TextWrapping::Wrap),
+            picker,
+            ScrollViewer::new()
+                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                .content(graph),
+        ))
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_drop_requires_its_own_primary_press_and_release_even_when_capture_loss_arrives_first() {
+        let g = WireGesture::default();
+        let press = PointerEventInfo { pointer_id: 3, capture_succeeded: Some(true), is_left_button_pressed: true, ..Default::default() };
+        let release = PointerEventInfo { pointer_id: 3, is_captured: true, ..Default::default() };
+        assert!(!g.finish("mic", release));
+        assert!(!g.press("mic", PointerEventInfo { is_left_button_pressed: false, is_right_button_pressed: true, ..press }));
+        assert!(!g.press("mic", PointerEventInfo { capture_succeeded: Some(false), ..press }));
+        assert!(g.press("mic", press));
+        assert!(!g.finish("other", release));
+        assert!(!g.finish("mic", PointerEventInfo { pointer_id: 4, ..release }));
+        let lost = g.capture("mic").unwrap();
+        assert!(g.current(lost));
+        assert!(g.finish("mic", PointerEventInfo { is_captured: false, ..release }));
+        assert!(!g.current(lost));
+        assert!(g.press("mic", press));
+        assert!(!g.current(lost));
+        g.clear();
+        assert!(!g.finish("mic", release));
+        assert!(g.press("mic", press));
+        assert!(g.finish("mic", release));
+        assert!(!g.finish("mic", release));
+    }
 }

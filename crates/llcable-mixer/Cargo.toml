@@ -3,7 +3,7 @@ name = "llcable-mixer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 publish.workspace = true
 
 [dependencies]
@@ -18,7 +18,8 @@ windows-reactor.workspace = true
 windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+llcable-wasapi.workspace = true
 nf-core.workspace = true
 nf-stages.workspace = true
 nf-vmic.workspace = true
-windows-reactor = { workspace = true, features = ["test"] }
+windows = { workspace = true, features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }

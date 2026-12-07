@@ -5,7 +5,7 @@ use std::path::Path;
 use llcable_control::voice::{EffectInfo, EngineState};
 use windows_reactor::*;
 
-use super::{Msg, NOT_RUN, Window};
+use super::{Msg, Window};
 use crate::effect_picker;
 use crate::widgets::{card, secondary, selectable};
 
@@ -16,10 +16,7 @@ impl Window {
         }
         self.choosing_effect = true;
         let owner = effect_picker::owner();
-        context.spawn_background_with_rejection(
-            move |_| Msg::EffectChosen(effect_picker::choose(owner)),
-            Msg::EffectChosen(Err(NOT_RUN.to_owned())),
-        );
+        Self::background(context, move || Msg::EffectChosen(effect_picker::choose(owner)));
     }
 
     pub(super) fn active_effect(&self) -> Option<&EffectInfo> {
@@ -55,9 +52,11 @@ impl Window {
             return card("CLAP effect", None, pick);
         };
         let remove = Button::new().is_enabled(enabled).on_click(context.callback(|()| Msg::RemoveEffect)).content("Remove");
-        let bypass =
-            CheckBox::new().is_checked(chosen.bypass).on_is_checked_changed(context.callback(Msg::BypassEffect)).content("Bypass effect");
-        let controls = if let Some(effect) = self.active_effect() {
+        let bypass = CheckBox::new()
+            .is_checked(chosen.bypass)
+            .on_is_checked_changed(context.callback(|checked: Option<bool>| Msg::BypassEffect(checked.unwrap_or(false))))
+            .content("Bypass effect");
+        let controls: View = if let Some(effect) = self.active_effect() {
             let params = effect.params.iter().filter_map(|p| {
                 let value = param_value(chosen.params.get(&p.id).copied().unwrap_or(p.default), p.min, p.max, p.stepped)?;
                 let (path, plugin_id, id) = (path.clone(), effect.plugin_id.clone(), p.id);
@@ -72,21 +71,21 @@ impl Window {
                         id,
                         value,
                     }))
-                    .slot(NumberBoxSlot::Header, p.name.as_str());
-                Some((p.id, field))
+                    .header(p.name.as_str());
+                Some(keyed(p.id, field))
             });
             let fallback: View = if effect.failed {
                 secondary("The effect host stopped. Dry audio continues. Stop and start the filter to reload the effect.").into()
             } else if effect.missed_blocks > 0 {
                 secondary(format!("Effect missed {} blocks. Dry audio played for those blocks.", effect.missed_blocks)).into()
             } else {
-                View::empty()
+                View::from(Border::new())
             };
-            let parameters = View::keyed_fragment([(
+            let parameters = Grid::new().keyed_children([keyed(
                 format!("{}:{}", effect.path.display(), effect.plugin_id),
                 StackPanel::new().spacing(6.0).keyed_children(params),
             )]);
-            StackPanel::new().spacing(6.0).children((TextBlock::new().text(effect.name.as_str()), parameters, fallback))
+            StackPanel::new().spacing(6.0).children((TextBlock::new().text(effect.name.as_str()), parameters, fallback)).into()
         } else if self.status.state == EngineState::Running {
             secondary("Waiting for the effect host.").into()
         } else {

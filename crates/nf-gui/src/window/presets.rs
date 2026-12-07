@@ -70,7 +70,7 @@ impl Window {
         let selected = names.iter().position(|name| Some(name) == picker.selected.as_ref());
         let save_label = if self.settings.presets.contains_key(picker.name.trim()) { "Replace preset" } else { "Save preset" };
         let list: View = if names.is_empty() {
-            View::empty()
+            View::from(Border::new())
         } else {
             let choices = names.clone();
             let select = ComboBox::new()
@@ -82,7 +82,7 @@ impl Window {
                     // A replacement ComboBox may also emit a selection-cleared notification.
                     Msg::Preset(PresetAction::Select(index.and_then(|i| choices.get(i).cloned())))
                 }))
-                .slot(ComboBoxSlot::Header, "Saved pipelines");
+                .header("Saved pipelines");
             let buttons = StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                 Button::new()
                     .is_enabled(selected.is_some() && !self.test.busy())
@@ -93,24 +93,26 @@ impl Window {
                     .on_click(context.callback(|()| Msg::Preset(PresetAction::Remove)))
                     .content("Remove"),
             ));
-            StackPanel::new().spacing(8.0).children((View::keyed_fragment([(names.join("\0"), select)]), buttons))
+            StackPanel::new().spacing(8.0).children((Grid::new().keyed_children([keyed(names.join("\0"), select)]), buttons)).into()
         };
         let body = StackPanel::new().spacing(8.0).children((
             list,
             TextBox::new()
                 .text(picker.name.as_str())
-                .on_text_changed(context.callback(|name| Msg::Preset(PresetAction::Name(name))))
-                .slot(TextBoxSlot::Header, "Preset name"),
+                .on_text_changed(context.callback(|name: std::rc::Rc<str>| Msg::Preset(PresetAction::Name(name.to_string()))))
+                .header("Preset name"),
             Button::new()
                 .is_enabled(!picker.name.trim().is_empty())
                 .on_click(context.callback(|()| Msg::Preset(PresetAction::Save)))
                 .content(save_label),
-            if picker.feedback.is_empty() { View::empty() } else { secondary(picker.feedback.as_str()).into() },
+            if picker.feedback.is_empty() { View::from(Border::new()) } else { secondary(picker.feedback.as_str()).into() },
         ));
         Expander::new()
             .is_expanded(picker.expanded)
             .on_is_expanded_changed(context.callback(|open| Msg::Preset(PresetAction::Expand(open))))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .slots([SlotView::new(ExpanderSlot::Header, "Processing presets"), SlotView::new(ExpanderSlot::Content, body)])
+            .header("Processing presets")
+            .content(body)
+            .into()
     }
 }

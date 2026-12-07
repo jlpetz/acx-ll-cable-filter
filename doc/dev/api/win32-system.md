@@ -18,8 +18,8 @@ Path prefixes (registry root `R` = `C:\Users\Administrator\.cargo\registry\src\i
 **Versions.** The paths and line numbers below describe the original `windows` 0.62.2 audit.
 The workspace now uses `windows` 0.101 for general Win32 calls. WASAPI 0.28 returns COM interfaces from
 `windows` 0.62.2. Code calling those interfaces imports their matching bindings as `wasapi_windows`.
-`llcable_wasapi::event_handle` borrows a WASAPI event's raw handle for a Win32 wait. Reactor 0.100 has
-its own `windows-core` types. Keep each binding generation's COM interfaces and error types together.
+`llcable_wasapi::event_handle` borrows a WASAPI event's raw handle for a Win32 wait. Reactor and general Win32 calls both
+use `windows-core` 0.101. Keep each binding generation's COM interfaces and error types together.
 
 ---
 

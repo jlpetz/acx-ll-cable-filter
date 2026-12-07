@@ -16,6 +16,11 @@ const GAP: f64 = 22.0;
 const NODE_HEIGHT: f64 = 42.0;
 const SOURCE_Y: f64 = 10.0;
 const DRAG_PORT: f64 = 26.0;
+const SEND_RING: f64 = 10.0;
+const SEND_RING_BUTTON: f64 = 56.0;
+const SEND_RING_TARGET: f64 = 20.0;
+const SEND_BUTTON_HEIGHT: f64 = 36.0;
+const SECONDARY_TARGET_HEIGHT: f64 = 22.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Press {
@@ -34,6 +39,35 @@ impl Gesture {
 
     fn owns(&self, source: usize) -> bool {
         matches!(self.0.get(), Some(Press::Captured(s) | Press::ReleasedCapture(s)) if s == source)
+    }
+
+    fn press(&self, source: usize, captured: Option<bool>, left: bool) -> bool {
+        if captured == Some(true) && left {
+            self.0.set(Some(Press::Captured(source)));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn moving(&self, source: usize, left: bool) -> bool {
+        left && self.0.get() == Some(Press::Captured(source))
+    }
+
+    fn lose_capture(&self, source: usize) -> bool {
+        if self.0.get() != Some(Press::Captured(source)) {
+            return false;
+        }
+        self.0.set(Some(Press::ReleasedCapture(source)));
+        true
+    }
+
+    fn finish(&self, source: usize) -> bool {
+        if !self.owns(source) {
+            return false;
+        }
+        self.reset();
+        true
     }
 }
 
@@ -106,40 +140,34 @@ fn drag_socket(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, layout: &Layout) 
         .automation_name(format!("{} wiring socket", SOURCES[s]))
         .capture_pointer_on_press(true)
         .on_pointer_pressed(move |event: PointerEventInfo| {
-            if event.capture_succeeded && event.is_left_button_pressed {
-                pressed.0.set(Some(Press::Captured(s)));
-                send.send(Msg::WireDrag(Some((s, x + event.x, y + event.y))));
-            } else if pressed.owns(s) {
-                pressed.reset();
-                send.send(Msg::WireDrag(None));
+            if pressed.press(s, event.capture_succeeded, event.is_left_button_pressed) {
+                let _ = send.send(Msg::WireDrag(Some((s, x + event.x, y + event.y))));
+            } else if pressed.finish(s) {
+                let _ = send.send(Msg::WireDrag(None));
             }
         })
         .on_pointer_moved(move |event: PointerEventInfo| {
-            if moved.0.get() == Some(Press::Captured(s)) && event.is_left_button_pressed {
-                update.send(Msg::WireDrag(Some((s, x + event.x, y + event.y))));
+            if moved.moving(s, event.is_left_button_pressed) {
+                let _ = update.send(Msg::WireDrag(Some((s, x + event.x, y + event.y))));
             }
         })
         .on_pointer_released(move |event: PointerEventInfo| {
-            if released.owns(s) {
-                released.reset();
+            if released.finish(s) {
                 if let Some(d) = output_at(&outputs, output_y, x + event.x, y + event.y) {
-                    finish.send(Msg::ConnectSend(s, d));
+                    let _ = finish.send(Msg::ConnectSend(s, d));
                 }
-                finish.send(Msg::WireDrag(None));
+                let _ = finish.send(Msg::WireDrag(None));
             }
         })
         .on_pointer_capture_lost(move || {
-            // Reactor 0.100 calls ReleasePointerCapture before queueing PointerReleased. Hide the lead immediately
-            // on loss, and let the matching release report its final position. Cancellation and navigation disarm it.
-            if lost.0.get() == Some(Press::Captured(s)) {
-                lost.0.set(Some(Press::ReleasedCapture(s)));
-                clear_lost.send(Msg::WireDrag(None));
+            // Native capture loss can arrive before release. Hide the lead and keep the final drop armed until release or cancellation.
+            if lost.lose_capture(s) {
+                let _ = clear_lost.send(Msg::WireDrag(None));
             }
         })
         .on_pointer_canceled(move || {
-            if canceled.owns(s) {
-                canceled.reset();
-                clear_cancel.send(Msg::WireDrag(None));
+            if canceled.finish(s) {
+                let _ = clear_cancel.send(Msg::WireDrag(None));
             }
         })
         .content(Canvas::new().children((
@@ -152,14 +180,15 @@ fn drag_socket(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, layout: &Layout) 
 fn secondary_press(content: View, width: f64, action: Callback<()>) -> View {
     Border::new()
         .width(width)
-        .height(22.0)
+        .height(SECONDARY_TARGET_HEIGHT)
         .background(Color::transparent())
         .on_pointer_pressed(move |event: PointerEventInfo| {
             if event.is_right_button_pressed {
-                let _ = action.call(());
+                action.call(());
             }
         })
         .content(content)
+        .into()
 }
 
 fn stage_node(cx: &ViewContext<Mixer>, scope: Scope, position: usize, stage: Stage, x: f64, y: f64) -> View {
@@ -188,10 +217,14 @@ fn stage_node(cx: &ViewContext<Mixer>, scope: Scope, position: usize, stage: Sta
         .flyout_with(Flyout::rich(actions).placement(FlyoutPlacement::Bottom))
 }
 
+fn disconnect_choices(sends: &[(usize, usize)]) -> Vec<(String, (usize, usize))> {
+    sends.iter().map(|&(s, d)| (format!("Disconnect {} → {}", SOURCES[s], DESTS[d]), (s, d))).collect()
+}
+
 /// The native flyout lists the actual sends at this junction. Choosing one only removes that branch.
 fn junction(cx: &ViewContext<Mixer>, label: &str, sends: &[(usize, usize)], x: f64, y: f64) -> View {
-    let entries: Vec<_> = sends.iter().map(|&(s, d)| (format!("Disconnect {} → {}", SOURCES[s], DESTS[d]), (s, d))).collect();
-    let menu = entries.iter().enumerate().map(|(i, (name, _))| MenuItem::item(i, name.clone())).collect::<Vec<_>>();
+    let entries = disconnect_choices(sends);
+    let menu = entries.iter().map(|(name, _)| MenuItem::item(name.clone(), name.clone())).collect::<Vec<_>>();
     let sender = cx.sender();
     let button = Button::new()
         .style(ButtonStyle::Default)
@@ -199,12 +232,18 @@ fn junction(cx: &ViewContext<Mixer>, label: &str, sends: &[(usize, usize)], x: f
         .height(28.0)
         .automation_name(format!("{label} junction. Choose a connection to disconnect"))
         .content(TextBlock::new().font_size(12.0).text(label))
-        .menu(Menu::new(menu, move |choice: String| {
-            if let Some((_, (s, d))) = entries.iter().find(|(name, _)| *name == choice) {
-                sender.send(Msg::DisconnectSend(*s, *d));
+        .menu(Menu::new(menu, move |choice: Key| {
+            if let Some((_, (s, d))) = entries.iter().find(|(name, _)| Some(name.as_str()) == choice.as_str()) {
+                let _ = sender.send(Msg::DisconnectSend(*s, *d));
             }
         }));
-    Border::new().canvas_left(x - 31.0).canvas_top(y - 14.0).corner_radius(4.0).background(ThemeBrush::SolidBackground).content(button)
+    Border::new()
+        .canvas_left(x - 31.0)
+        .canvas_top(y - 14.0)
+        .corner_radius(4.0)
+        .background(ThemeBrush::SolidBackground)
+        .content(button)
+        .into()
 }
 
 fn send_control(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, d: usize, x: f64, y: f64) -> View {
@@ -215,14 +254,14 @@ fn send_control(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, d: usize, x: f64
     // WinUI's native button reserves horizontal padding. Give the hit target its own width and centre the glyph inside it.
     let (width, hit_width, content): (f64, f64, View) = if db == 0 {
         (
-            56.0,
-            20.0,
+            SEND_RING_BUTTON,
+            SEND_RING_TARGET,
             Border::new()
-                .width(10.0)
-                .height(10.0)
+                .width(SEND_RING)
+                .height(SEND_RING)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
-                .corner_radius(5.0)
+                .corner_radius(SEND_RING / 2.0)
                 .border_thickness(2.0)
                 .border_brush(ThemeBrush::Accent)
                 .background(ThemeBrush::SolidBackground)
@@ -241,9 +280,9 @@ fn send_control(app: &Mixer, cx: &ViewContext<Mixer>, s: usize, d: usize, x: f64
     };
     Button::new()
         .width(width)
-        .height(36.0)
+        .height(SEND_BUTTON_HEIGHT)
         .canvas_left(x - width / 2.0)
-        .canvas_top(y - 18.0)
+        .canvas_top(y - SEND_BUTTON_HEIGHT / 2.0)
         .style(if selected { ButtonStyle::Accent } else { ButtonStyle::Subtle })
         .horizontal_content_alignment(HorizontalAlignment::Center)
         .vertical_content_alignment(VerticalAlignment::Center)
@@ -410,14 +449,10 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     if let Some((s, x, y)) = app.wire_drag {
         wire(&mut wires, layout.sources[s].x, SOURCE_Y + NODE_HEIGHT + DRAG_PORT / 2.0 - 4.0, x, y);
     }
-    // Keep the captured native element keyed by source even when connections and their generated line segments change.
-    let drawing = wires.into_iter().enumerate().map(|(i, element)| (format!("wire-{i}"), element));
-    let cards = nodes.into_iter().enumerate().map(|(i, element)| (format!("node-{i}"), element));
-    let ports = (0..SOURCES.len()).map(|s| (format!("port-{s}"), drag_socket(app, cx, s, &layout)));
-    let height = layout.output_y + NODE_HEIGHT + 8.0;
     // A transparent layer above the drawn leads and below interactive cards receives clicks in canvas coordinates.
     // Shared trunks and junctions deliberately have no single-send hit target.
     let sender = cx.sender();
+    let height = layout.output_y + NODE_HEIGHT + 8.0;
     let surface = Border::new()
         .background(Color::transparent())
         .width(layout.width)
@@ -427,11 +462,17 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
             if (event.is_left_button_pressed || event.is_right_button_pressed)
                 && let Some(send) = wire_at(&segments, event.x, event.y)
             {
-                sender.send(Msg::SelectWire(Some(send)));
+                let _ = sender.send(Msg::SelectWire(Some(send)));
             }
         });
-    let hit_layer = std::iter::once(("wire-hit-surface".into(), surface.into()));
-    let graph = Canvas::new().width(layout.width).height(height).keyed_children(drawing.chain(hit_layer).chain(cards).chain(ports));
+    // The sockets sit in a fixed canvas layer, so inserting wires and cards below them preserves native pointer capture.
+    let ports: Vec<View> = (0..SOURCES.len()).map(|s| drag_socket(app, cx, s, &layout)).collect();
+    let graph = Grid::new().width(layout.width).height(height).children((
+        Canvas::new().children(wires),
+        surface,
+        Canvas::new().children(nodes),
+        Canvas::new().children(ports),
+    ));
     let scrolling = ScrollViewer::new()
         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
@@ -443,22 +484,26 @@ pub(super) fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     let scope = app.wire_source.map_or(Scope::Output(app.output), Scope::Source);
     let label = format!("Edit {} effects", scope.title());
     let controls: View = if let Some((s, d)) = app.selected_wire {
-        StackPanel::new().spacing(4.0).children((
-            TextBlock::new().text(format!("{} → {}  ·  {}", SOURCES[s], DESTS[d], app.tap_name(s, d))).font_weight(FontWeight::SEMI_BOLD),
-            StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
-                Button::new().on_click(cx.callback(move |()| Msg::Edit(Scope::Send(s, d)))).content("Edit send"),
-                Button::new().on_click(cx.callback(move |()| Msg::DisconnectSend(s, d))).content("Disconnect"),
-                Button::new().on_click(cx.callback(|()| Msg::SelectWire(None))).content("Done"),
-            )),
-        ))
+        StackPanel::new()
+            .spacing(4.0)
+            .children((
+                TextBlock::new()
+                    .text(format!("{} → {}  ·  {}", SOURCES[s], DESTS[d], app.tap_name(s, d)))
+                    .font_weight(FontWeight::SEMI_BOLD),
+                StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
+                    Button::new().on_click(cx.callback(move |()| Msg::Edit(Scope::Send(s, d)))).content("Edit send"),
+                    Button::new().on_click(cx.callback(move |()| Msg::DisconnectSend(s, d))).content("Disconnect"),
+                    Button::new().on_click(cx.callback(|()| Msg::SelectWire(None))).content("Done"),
+                )),
+            ))
+            .into()
     } else {
         TextBlock::new().text(help).text_wrapping(TextWrapping::Wrap).into()
     };
-    StackPanel::new().spacing(10.0).children((
-        controls,
-        scrolling,
-        Button::new().on_click(cx.callback(move |()| Msg::Edit(scope))).content(label),
-    ))
+    StackPanel::new()
+        .spacing(10.0)
+        .children((controls, scrolling, Button::new().on_click(cx.callback(move |()| Msg::Edit(scope))).content(label)))
+        .into()
 }
 
 #[cfg(test)]

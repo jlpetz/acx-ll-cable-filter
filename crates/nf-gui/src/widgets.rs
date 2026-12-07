@@ -22,8 +22,7 @@ pub(crate) const MAX_CONTENT: f64 = 760.0;
 const SCROLLBAR: f64 = 16.0;
 /// The meter's narrowest track.
 pub(crate) const MIN_TRACK: f64 = 120.0;
-/// Secondary text: WinUI's theme brushes in Reactor 0.100.0 have no "secondary text", so it's the
-/// primary colour dimmed.
+/// The opacity of secondary text relative to the current theme's primary text colour.
 const SECONDARY_OPACITY: f64 = 0.72;
 
 /// The meters' track width for a window `window_width` DIPs wide: the card's inner width, in whole
@@ -42,12 +41,12 @@ pub(crate) fn section_title(title: &str) -> TextBlock {
 }
 
 /// Dimmed, wrapped text for hints and notes.
-pub(crate) fn secondary(text: impl Into<String>) -> TextBlock {
+pub(crate) fn secondary(text: impl AsRef<str>) -> TextBlock {
     TextBlock::new().text(text).text_wrapping(TextWrapping::Wrap).opacity(SECONDARY_OPACITY)
 }
 
-/// Wrapped text the user can select and copy (Reactor 0.100.0 has no clipboard API).
-pub(crate) fn selectable(text: impl Into<String>) -> TextBlock {
+/// Wrapped text the user can select and copy.
+pub(crate) fn selectable(text: impl AsRef<str>) -> TextBlock {
     TextBlock::new().text(text).text_wrapping(TextWrapping::Wrap).is_text_selection_enabled(true)
 }
 
@@ -55,10 +54,14 @@ pub(crate) fn selectable(text: impl Into<String>) -> TextBlock {
 /// title row's right (a section's ToggleSwitch).
 pub(crate) fn card(title: &str, extra: Option<View>, body: impl Into<View>) -> View {
     let title_row: View = match extra {
-        Some(extra) => Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
-            section_title(title).vertical_alignment(VerticalAlignment::Center).grid_column(0),
-            Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(extra),
-        )),
+        Some(extra) => Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(12.0)
+            .children((
+                section_title(title).vertical_alignment(VerticalAlignment::Center).grid_column(0),
+                Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(extra),
+            ))
+            .into(),
         None => section_title(title).into(),
     };
     Border::new()
@@ -68,24 +71,22 @@ pub(crate) fn card(title: &str, extra: Option<View>, body: impl Into<View>) -> V
         .corner_radius(8.0)
         .padding(Thickness::new(CARD_PADDING, 12.0, CARD_PADDING, 14.0))
         .content(StackPanel::new().spacing(10.0).children((title_row, body.into())))
+        .into()
 }
 
 /// A section's show/hide switch, its label beside it in both states.
 pub(crate) fn show_switch(label: &'static str, on: bool, on_toggled: Callback<bool>) -> View {
-    ToggleSwitch::new()
-        .is_on(on)
-        .on_toggled(on_toggled)
-        .slots([SlotView::new(ToggleSwitchSlot::OnContent, label), SlotView::new(ToggleSwitchSlot::OffContent, label)])
+    ToggleSwitch::new().is_on(on).on_toggled(on_toggled).on_content(label).off_content(label).into()
 }
 
 /// A ToggleSwitch with its header above.
 pub(crate) fn switch(header: &'static str, on: bool, on_toggled: Callback<bool>) -> View {
-    ToggleSwitch::new().is_on(on).on_toggled(on_toggled).slot(ToggleSwitchSlot::Header, header)
+    ToggleSwitch::new().is_on(on).on_toggled(on_toggled).header(header).into()
 }
 
 /// A ToggleSwitch with its header above and, under it, a dimmed line saying what it does and costs.
 pub(crate) fn described_switch(header: &'static str, description: &'static str, on: bool, on_toggled: Callback<bool>) -> View {
-    StackPanel::new().spacing(2.0).children((switch(header, on, on_toggled), secondary(description)))
+    StackPanel::new().spacing(2.0).children((switch(header, on, on_toggled), secondary(description))).into()
 }
 
 /// A slider over `span`, with its value in the header. `value` is clamped into the span first, so
@@ -98,7 +99,8 @@ pub(crate) fn slider(header: String, span: Span, value: f32, enabled: bool, on_c
         .step_frequency(f64::from(span.step))
         .is_enabled(enabled)
         .on_value_changed(on_change)
-        .slot(SliderSlot::Header, header)
+        .header(header)
+        .into()
 }
 
 /// A ComboBox over fixed items. `selected` must be in range: it's dropped otherwise rather than
@@ -112,7 +114,8 @@ pub(crate) fn combo(
         .is_enabled(enabled)
         .on_selection_changed(on_change)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .slot(ComboBoxSlot::Header, header)
+        .header(header)
+        .into()
 }
 
 /// A device ComboBox, keyed by its items: a changed list mounts a new native control, items first
@@ -128,8 +131,8 @@ pub(crate) fn device_combo(
         .is_enabled(enabled)
         .on_selection_changed(on_change)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .slot(ComboBoxSlot::Header, header);
-    View::keyed_fragment([(choices.key, combo)])
+        .header(header);
+    Grid::new().keyed_children([keyed(choices.key, combo)]).into()
 }
 
 #[cfg(test)]

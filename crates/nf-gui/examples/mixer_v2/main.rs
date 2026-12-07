@@ -88,7 +88,7 @@ struct Mixer {
     muted: [bool; DESTS.len()],
     tick: u32,
     demo_signal: bool,
-    clock: Option<ComponentTask>,
+    clock: Option<ComponentTimer>,
     width: f64,
     wire_source: Option<usize>,
     selected_wire: Option<(usize, usize)>,
@@ -276,14 +276,12 @@ impl Mixer {
 
     fn arm_clock(&mut self, cx: &ComponentContext<Self>) {
         let show_meters = matches!((self.page, self.panel), (Page::Mixer, None) | (_, Some(Panel::Diagnostics)));
-        if self.demo_signal
-            && show_meters
-            && !self.clock.as_ref().is_some_and(|t| matches!(t.status(), ComponentTaskStatus::Running | ComponentTaskStatus::Queued))
-        {
-            self.clock = Some(cx.spawn_background(|_| {
-                std::thread::sleep(Duration::from_millis(200));
-                Msg::Tick
-            }));
+        if self.demo_signal && show_meters {
+            if self.clock.is_none() {
+                self.clock = Some(cx.set_timeout(Duration::from_millis(200), Msg::Tick));
+            }
+        } else {
+            self.clock = None;
         }
     }
 
@@ -336,18 +334,18 @@ impl Mixer {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .on_selection_changed(move |i: Option<usize>| {
                 if let Some(&tap) = i.and_then(|i| ids.get(i)) {
-                    sender.send(Msg::Tap(s, d, tap));
+                    let _ = sender.send(Msg::Tap(s, d, tap));
                 }
             })
-            .slot(ComboBoxSlot::Header, "Take signal from");
+            .header("Take signal from");
         let slider = Slider::new()
             .minimum(-48.0)
             .maximum(12.0)
             .step_frequency(1.0)
             .value(f64::from(send.gain_db))
             .on_value_changed(cx.callback(move |v: f64| Msg::Gain(s, d, v.round() as i32)))
-            .slot(SliderSlot::Header, format!("Send gain  ·  {:+} dB", send.gain_db));
-        card(column(vec![View::keyed_fragment([(format!("{s}-{d}-{choices:?}"), tap)]), slider]))
+            .header(format!("Send gain  ·  {:+} dB", send.gain_db));
+        card(column(vec![Grid::new().keyed_children([keyed(format!("{s}-{d}-{choices:?}"), tap)]).into(), slider.into()]))
     }
 
     fn effects(&self, cx: &ViewContext<Self>) -> View {
@@ -370,12 +368,12 @@ impl Mixer {
                 if let Some(&scope) = i.and_then(|i| ids.get(i))
                     && scope != active
                 {
-                    sender.send(Msg::Edit(scope));
+                    let _ = sender.send(Msg::Edit(scope));
                 }
             })
-            .slot(ComboBoxSlot::Header, "Edit effects on");
+            .header("Edit effects on");
         let kinds: Vec<_> = Kind::ALL.into_iter().filter(|k| matches!(k, Kind::Echo | Kind::Noise | Kind::Gate | Kind::Gain)).collect();
-        let mut body = vec![View::keyed_fragment([(format!("{scopes:?}"), picker)]), editor::editor(self, cx, &kinds)];
+        let mut body = vec![Grid::new().keyed_children([keyed(format!("{scopes:?}"), picker)]).into(), editor::editor(self, cx, &kinds)];
         if let Scope::Send(s, d) = active {
             body.push(self.send_options(cx, s, d));
         }
@@ -409,13 +407,11 @@ impl Mixer {
             .automation_name("Demo signal")
             .on_toggled(move |on| {
                 if on != simulated {
-                    sender.send(Msg::DemoSignal(on));
+                    let _ = sender.send(Msg::DemoSignal(on));
                 }
             })
-            .slots([
-                SlotView::new(ToggleSwitchSlot::OnContent, "Demo signal on"),
-                SlotView::new(ToggleSwitchSlot::OffContent, "Demo signal off"),
-            ])
+            .on_content("Demo signal on")
+            .off_content("Demo signal off")
             .tooltip("Drive the simulated meters, or switch off for digital silence.");
         let identity = Grid::new().columns([GridLength::STAR, GridLength::Auto]).children((
             StackPanel::new()
@@ -424,7 +420,7 @@ impl Mixer {
                 .children((title, muted("V2 prototype").vertical_alignment(VerticalAlignment::Center))),
             Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(signal_switch),
         ));
-        StackPanel::new().margin(Thickness::new(20.0, 12.0, 20.0, 8.0)).spacing(8.0).children((identity, bar))
+        StackPanel::new().margin(Thickness::new(20.0, 12.0, 20.0, 8.0)).spacing(8.0).children((identity, bar)).into()
     }
 }
 
@@ -455,7 +451,7 @@ impl Component for Mixer {
         cx.window_title("ACX-LL-Cable · Mixer v2");
         cx.window_visuals(
             WindowVisuals::new()
-                .backdrop(WindowBackdrop::Mica)
+                .backdrop(SystemBackdrop::Mica)
                 .theme(self.prefs.window_theme())
                 .client_size(1000.0, 660.0)
                 .constraints(WindowConstraints { min_width: Some(565.0), min_height: Some(420.0), ..Default::default() }),
@@ -469,7 +465,8 @@ impl Component for Mixer {
             column(vec![
                 Grid::new()
                     .columns([GridLength::STAR, GridLength::Auto])
-                    .children((heading(label), Border::new().grid_column(1).content(action("Back", cx.callback(|()| Msg::Back), false)))),
+                    .children((heading(label), Border::new().grid_column(1).content(action("Back", cx.callback(|()| Msg::Back), false))))
+                    .into(),
                 content,
             ])
         } else {
@@ -484,12 +481,14 @@ impl Component for Mixer {
             parts.push(muted(msg).into());
         }
         parts.push(body);
-        let body =
-            StackPanel::new().spacing(8.0).margin(Thickness::new(20.0, 6.0, 20.0, 18.0)).keyed_children(parts.into_iter().enumerate());
-        Grid::new().rows([GridLength::Auto, GridLength::STAR]).children((
-            self.header(cx),
-            ScrollViewer::new().grid_row(1).vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(body),
-        ))
+        let body = StackPanel::new().spacing(8.0).margin(Thickness::new(20.0, 6.0, 20.0, 18.0)).children(parts);
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR])
+            .children((
+                self.header(cx),
+                ScrollViewer::new().grid_row(1).vertical_scroll_bar_visibility(ScrollBarVisibility::Auto).content(body),
+            ))
+            .into()
     }
 }
 

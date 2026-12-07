@@ -10,9 +10,9 @@ pub(super) fn mixer(app: &Preview, cx: &ViewContext<Preview>) -> View {
         DESTS
             .iter()
             .enumerate()
-            .map(|(d, _)| (d, Border::new().grid_column(d as i32).content(output_strip(app, cx, d, sends_to == Some(d))))),
+            .map(|(d, _)| keyed(d, Border::new().grid_column(d as i32).content(output_strip(app, cx, d, sends_to == Some(d))))),
     );
-    let mut body = vec![heading("Destination mixes").into(), muted("Choose the sources to mix at each destination.").into(), strips];
+    let mut body = vec![heading("Destination mixes").into(), muted("Choose the sources to mix at each destination.").into(), strips.into()];
     if let Some(d) = sends_to {
         let sends: Vec<View> = SOURCES
             .iter()
@@ -62,9 +62,9 @@ fn output_strip(app: &Preview, cx: &ViewContext<Preview>, d: usize, selected: bo
         body.push(
             ToggleButton::new()
                 .is_checked(connected)
-                .on_is_checked_changed(move |checked| {
-                    if checked != connected {
-                        sender.send(Msg::Send(s, d));
+                .on_is_checked_changed(move |checked: Option<bool>| {
+                    if checked.is_some_and(|checked| checked != connected) {
+                        let _ = sender.send(Msg::Send(s, d));
                     }
                 })
                 .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -82,4 +82,5 @@ fn output_strip(app: &Preview, cx: &ViewContext<Preview>, d: usize, selected: bo
         .border_thickness(1.0)
         .border_brush(if selected { ThemeBrush::Accent } else { ThemeBrush::CardStroke })
         .content(column(body))
+        .into()
 }

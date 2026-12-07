@@ -1,8 +1,8 @@
 //! The meters and the live latency readout (gui.md sections 4 and 5): a child component with its own
-//! re-armed telemetry waiter, so a 20 Hz tick re-renders only this small view, not the whole window
-//! (windows-reactor.md pitfall 6). Its `Input` only changes when a toggle or the window's width does.
+//! re-armed telemetry timer, so a 20 Hz tick re-renders only this small view, not the whole window
+//! (windows-reactor.md pitfall 6). The window suspends the timer when minimized.
 //!
-//! The waiter runs at 20 Hz while the engine runs and either section is shown, at 2 Hz while the
+//! The timer runs at 20 Hz while the engine runs and either section is shown, at 2 Hz while the
 //! engine is stopped (to notice it start), and not at all while both are hidden: the window's own
 //! 2 Hz status waiter is the clock then.
 
@@ -14,7 +14,7 @@ use windows_reactor::*;
 
 use crate::meter::{self, CLIP_RED};
 use crate::widgets::{card, secondary, show_switch};
-use crate::{SharedEngine, format, waiting};
+use crate::{SharedEngine, format};
 
 /// 20 Hz: the meters' rate while the engine runs.
 const FAST_TICK: Duration = Duration::from_millis(50);
@@ -30,6 +30,7 @@ pub(crate) struct LiveInput {
     pub show_meters: bool,
     /// `processing.latency_readout_enabled`: the "Live readout" toggle.
     pub show_readout: bool,
+    pub minimized: bool,
     pub direct: bool,
     /// The meters' track width ([`crate::widgets::track_width`]).
     pub track: f64,
@@ -39,14 +40,12 @@ pub(crate) struct LiveInput {
 
 impl LiveInput {
     fn visible(&self) -> bool {
-        self.show_meters || self.show_readout
+        !self.minimized && (self.show_meters || self.show_readout)
     }
 }
 
 pub(crate) enum LiveMsg {
-    /// A fresh snapshot, boxed: it's about 300 bytes, and the message is moved through the UI's queue (one small allocation
-    /// a tick, on the UI side).
-    Tick(Box<TelemetrySnapshot>),
+    Tick,
     /// The CLIP badge was clicked.
     ResetClip,
 }
@@ -55,26 +54,20 @@ pub(crate) struct Live {
     engine: Arc<Engine>,
     visible: bool,
     telemetry: TelemetrySnapshot,
-    /// The waiter in flight; exactly one at a time while visible.
-    feed: Option<ComponentTask>,
+    /// Dropping the timer cancels delivery when the meters are hidden or their component unmounts.
+    feed: Option<ComponentTimer>,
 }
 
 impl Live {
-    /// Arms the waiter unless one is in flight or there's nothing to show. Called after every
-    /// message and input change: a delivered tick re-arms here, and a chain that ended (a rejected
-    /// spawn) restarts at the next event rather than never.
     fn ensure_feed(&mut self, context: &ComponentContext<Self>) {
-        if !self.visible || waiting(self.feed.as_ref()) {
+        if !self.visible {
+            self.feed = None;
             return;
         }
-        let tick = if self.telemetry.state == EngineState::Running { FAST_TICK } else { SLOW_TICK };
-        let engine = Arc::clone(&self.engine);
-        self.feed = Some(context.spawn_background(move |cancel| {
-            // std's sleep is a high-resolution waitable timer on Windows: 50 ms isn't rounded up to the 15.6 ms tick
-            std::thread::sleep(tick);
-            // Cancelled when the window closes: the result is discarded, so skip the read
-            LiveMsg::Tick(Box::new(if cancel.is_cancelled() { TelemetrySnapshot::default() } else { engine.telemetry() }))
-        }));
+        if self.feed.is_none() {
+            let tick = if self.telemetry.state == EngineState::Running { FAST_TICK } else { SLOW_TICK };
+            self.feed = Some(context.set_timeout(tick, LiveMsg::Tick));
+        }
     }
 
     fn meters(&self, track: f64, context: &ViewContext<Self>) -> View {
@@ -86,16 +79,19 @@ impl Live {
         };
         let numbers = |m: MeterSnapshot| if running { format::meter_numbers(m) } else { format::DASH.to_owned() };
         let near_clip: View =
-            if running && t.near_clip { secondary("Near clipping: turn the mic's gain down").into() } else { View::empty() };
-        let output_extra: View = if running { secondary(format::reduction_and_speech(t)).into() } else { View::empty() };
-        StackPanel::new().spacing(6.0).children((
-            meter_header("Input", numbers(t.input), clip_badge(t.clip_latched, context), 0.0),
-            meter::bar(shown(t.input), track),
-            near_clip,
-            meter_header("Output", numbers(t.output), View::empty(), 6.0),
-            meter::bar(shown(t.output), track),
-            output_extra,
-        ))
+            if running && t.near_clip { secondary("Near clipping: turn the mic's gain down").into() } else { View::from(Border::new()) };
+        let output_extra: View = if running { secondary(format::reduction_and_speech(t)).into() } else { View::from(Border::new()) };
+        StackPanel::new()
+            .spacing(6.0)
+            .children((
+                meter_header("Input", numbers(t.input), clip_badge(t.clip_latched, context), 0.0),
+                meter::bar(shown(t.input), track),
+                near_clip,
+                meter_header("Output", numbers(t.output), View::from(Border::new()), 6.0),
+                meter::bar(shown(t.output), track),
+                output_extra,
+            ))
+            .into()
     }
 
     fn readout(&self, direct: bool) -> View {
@@ -106,18 +102,21 @@ impl Live {
             "Excludes the cable's own buffer and the receiving app."
         });
         if t.state != EngineState::Running {
-            return StackPanel::new().spacing(4.0).children((secondary("Shown while the filter runs."), note));
+            return StackPanel::new().spacing(4.0).children((secondary("Shown while the filter runs."), note)).into();
         }
-        StackPanel::new().spacing(4.0).children((
-            TextBlock::new().text(format::pipeline(t)).font_weight(FontWeight::SEMI_BOLD),
-            TextBlock::new().text(format::budget(t)).text_wrapping(TextWrapping::Wrap),
-            TextBlock::new().text(format::clocks(t)).text_wrapping(TextWrapping::Wrap),
-            TextBlock::new().text(format::streams(t, direct)).text_wrapping(TextWrapping::Wrap),
-            TextBlock::new().text(format::cpu(t)).text_wrapping(TextWrapping::Wrap),
-            TextBlock::new().text(format::dropouts(t)).text_wrapping(TextWrapping::Wrap),
-            TextBlock::new().text(format::allocations(t)).text_wrapping(TextWrapping::Wrap),
-            note,
-        ))
+        StackPanel::new()
+            .spacing(4.0)
+            .children((
+                TextBlock::new().text(format::pipeline(t)).font_weight(FontWeight::SEMI_BOLD),
+                TextBlock::new().text(format::budget(t)).text_wrapping(TextWrapping::Wrap),
+                TextBlock::new().text(format::clocks(t)).text_wrapping(TextWrapping::Wrap),
+                TextBlock::new().text(format::streams(t, direct)).text_wrapping(TextWrapping::Wrap),
+                TextBlock::new().text(format::cpu(t)).text_wrapping(TextWrapping::Wrap),
+                TextBlock::new().text(format::dropouts(t)).text_wrapping(TextWrapping::Wrap),
+                TextBlock::new().text(format::allocations(t)).text_wrapping(TextWrapping::Wrap),
+                note,
+            ))
+            .into()
     }
 }
 
@@ -139,6 +138,7 @@ fn meter_header(name: &str, numbers: String, badge: View, top: f64) -> View {
                 .tooltip("The bar starts at −60 dBFS. Levels at or below −120 dBFS display as −∞."),
             Border::new().grid_column(2).vertical_alignment(VerticalAlignment::Center).content(badge),
         ))
+        .into()
 }
 
 /// The "CLIP" badge: red once the input has clipped, until clicked (which resets the engine's latch).
@@ -187,7 +187,12 @@ impl Component for Live {
 
     fn update(&mut self, message: LiveMsg, context: &ComponentContext<Self>) {
         match message {
-            LiveMsg::Tick(telemetry) => self.telemetry = *telemetry,
+            LiveMsg::Tick => {
+                self.feed = None;
+                if self.visible {
+                    self.telemetry = self.engine.telemetry();
+                }
+            }
             LiveMsg::ResetClip => {
                 // Cheap: one atomic store. Cleared here too, so the badge doesn't wait for the next tick.
                 self.engine.reset_clip();
@@ -198,11 +203,14 @@ impl Component for Live {
     }
 
     fn view(&self, input: &LiveInput, context: &mut ViewContext<Self>) -> View {
-        let meters = if input.show_meters { self.meters(input.track, context) } else { View::empty() };
-        let readout = if input.show_readout { self.readout(input.direct) } else { View::empty() };
-        StackPanel::new().spacing(crate::widgets::SECTION_SPACING).children((
-            card("Meters", Some(show_switch("Show meters", input.show_meters, input.on_show_meters.clone())), meters),
-            card("Latency", Some(show_switch("Live readout", input.show_readout, input.on_show_readout.clone())), readout),
-        ))
+        let meters = if input.show_meters { self.meters(input.track, context) } else { View::from(Border::new()) };
+        let readout = if input.show_readout { self.readout(input.direct) } else { View::from(Border::new()) };
+        StackPanel::new()
+            .spacing(crate::widgets::SECTION_SPACING)
+            .children((
+                card("Meters", Some(show_switch("Show meters", input.show_meters, input.on_show_meters.clone())), meters),
+                card("Latency", Some(show_switch("Live readout", input.show_readout, input.on_show_readout.clone())), readout),
+            ))
+            .into()
     }
 }

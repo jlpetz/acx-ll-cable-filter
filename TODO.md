@@ -18,7 +18,7 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 - Decided (owner, 2026-10-26): Windows 11 only; its own repo, outside TMR; public release is the intent; its own TODO list; CLAP hosting for post-effect plugins, with a published host profile, and the AEC and noise filter in the same format (#17; the owner's OK, 2026-11-02); large pages by default (#6); GTCRN dropped (#5); the FastEnhancer licence question waits until we get there (#5).
 - Owner's wish (tentative, 'should probably publish the spec'): a standard stage interface, published so others can add stages such as a voice changer (#3, #17).
 - Decided (owner, 2026-10-28): the x86-64-v3 CPU baseline, like TMR; both exes check the CPU first and refuse others (exit 5). TMR's commit rules, rustfmt settings and fmt-then-clippy routine (`CLAUDE.md`).
-- Pin exact versions: `wasapi =0.26.0`, `windows-reactor =0.100.0`, `sonora =0.3.0` (since 2026-11-20; vendored, its FTZ/DAZ guard made a feature, off by default, #10; the earlier vendored `mul_add` patch went with the v3 baseline), later `ort =2.0.0-rc.15`.
+- The workspace pins `wasapi =0.28.0`, `windows-reactor =0.101.0`, `sonora =0.3.0` and `ort =2.0.0-rc.15`. The vendored Sonora FTZ/DAZ build option defaults to off (#10).
 - The old pre-move copy at `C:\Users\Administrator\Downloads\TMR\noise-filter` was deleted 2026-11-02 (the owner's OK; it held only a TODO.md, `doc/` and `todo_check.py` from 2026-10-26).
 **Next**: start future sessions in this folder; keep the crate layout as the stage interface (#17) and model stages (#5) land.
 **Detail**: this entry; project rules in `CLAUDE.md`
@@ -273,8 +273,8 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ---
 
 ### 25. [gui] Move to Reactor 0.101 and simplify the first mixer route
-**Priority**: High before the Windows 11 trial | **Status**: the non-GUI dependencies are updated. The shared-capture timestamp investigation found a stalled test reader and fixed split-packet loss accounting in both apps. Both GUIs currently use Reactor 0.100.
+**Priority**: High before the Windows 11 trial | **Status**: both shipping GUIs run on Reactor 0.101. The audio dependencies and shared-capture timestamp fix have their own tested baseline. Both windows retain their existing settings and workflows.
 
-**Next**: port both GUIs to 0.101, preserve the interactions covered by the old harness, and verify minimised audio and meters. Keep legacy available. Try the single-mic workflow in the mixer before deciding whether a separate Simple mode is needed. The physical Windows 11 tester ZIP and Inno trial follow in the order in the detail.
+**Next**: try one mic routed to one cable in the mixer before deciding whether it needs a separate Simple mode. On physical Windows 11, check wiring drags through a redraw and run the tester ZIP with real devices. Keep legacy available. Trial Inno after the clean ZIP install.
 
 **Detail**: `doc/todo/25-reactor-upgrade.md`

@@ -15,15 +15,23 @@ pub(super) fn editor(app: &Preview, cx: &ViewContext<Preview>, kinds: &[Kind]) -
         TextBlock::new().text(scope.title()).font_size(16.0).font_weight(FontWeight::SEMI_BOLD).text_wrapping(TextWrapping::Wrap),
         muted(scope.description()),
     ));
-    let stack = if stages.is_empty() {
-        Border::new().padding(Thickness::new(0.0, 10.0, 0.0, 10.0)).content(muted("Dry signal · no stages"))
+    let stack: View = if stages.is_empty() {
+        Border::new().padding(Thickness::new(0.0, 10.0, 0.0, 10.0)).content(muted("Dry signal · no stages")).into()
     } else {
-        StackPanel::new().spacing(6.0).keyed_children(stages.iter().enumerate().map(|(index, stage)| {
-            let selected = app.selected_stage == Some(stage.id);
-            (stage.id, stage_row(stage, index, stages.len(), selected, cx))
-        }))
+        StackPanel::new()
+            .spacing(6.0)
+            .keyed_children(stages.iter().enumerate().map(|(index, stage)| {
+                let selected = app.selected_stage == Some(stage.id);
+                keyed(stage.id, stage_row(stage, index, stages.len(), selected, cx))
+            }))
+            .into()
     };
-    card(column(vec![header, scope_label, if app.catalog { catalog(cx, kinds) } else { View::empty() }, stack]))
+    let mut sections = vec![header.into(), scope_label.into()];
+    if app.catalog {
+        sections.push(catalog(cx, kinds));
+    }
+    sections.push(stack);
+    card(column(sections))
 }
 
 fn catalog(cx: &ViewContext<Preview>, kinds: &[Kind]) -> View {
@@ -40,7 +48,7 @@ fn catalog(cx: &ViewContext<Preview>, kinds: &[Kind]) -> View {
             .grid_column((i % 2) as i32)
             .on_click(cx.callback(move |()| Msg::Add(kind)))
             .content(body);
-        (i, pick)
+        keyed(i, pick)
     });
     Grid::new()
         .columns([GridLength::STAR; 2])
@@ -48,6 +56,7 @@ fn catalog(cx: &ViewContext<Preview>, kinds: &[Kind]) -> View {
         .column_spacing(4.0)
         .row_spacing(4.0)
         .keyed_children(tiles)
+        .into()
 }
 
 fn stage_row(stage: &Stage, index: usize, count: usize, selected: bool, cx: &ViewContext<Preview>) -> View {
@@ -70,9 +79,9 @@ fn stage_row(stage: &Stage, index: usize, count: usize, selected: bool, cx: &Vie
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .on_click(cx.callback(move |()| Msg::StageDetails(id)))
         .content(head);
-    let mut parts = vec![button];
+    let mut parts = vec![button.into()];
     if selected {
-        let parameter = if matches!(kind, Kind::Echo) {
+        let parameter: View = if matches!(kind, Kind::Echo) {
             let sender = cx.sender();
             let choices = ["Speakers (system playback)", "Headset playback", SOURCES[1]];
             ComboBox::new()
@@ -81,10 +90,11 @@ fn stage_row(stage: &Stage, index: usize, count: usize, selected: bool, cx: &Vie
                 .selected_index(Some(stage.value.clamp(0, 2) as usize))
                 .on_selection_changed(Callback::new(move |index: Option<usize>| {
                     if let Some(index) = index.filter(|i| *i < choices.len()) {
-                        sender.send(Msg::SetValue(id, index as i32));
+                        let _ = sender.send(Msg::SetValue(id, index as i32));
                     }
                 }))
-                .slot(ComboBoxSlot::Header, "Echo reference (side input)")
+                .header("Echo reference (side input)")
+                .into()
         } else {
             let (low, high) = kind.range();
             Slider::new()
@@ -93,7 +103,8 @@ fn stage_row(stage: &Stage, index: usize, count: usize, selected: bool, cx: &Vie
                 .step_frequency(1.0)
                 .value(f64::from(stage.value))
                 .on_value_changed(cx.callback(move |v: f64| Msg::SetValue(id, v.round() as i32)))
-                .slot(SliderSlot::Header, format!("{}  ·  {}", kind.param(), kind.format(stage.value)))
+                .header(format!("{}  ·  {}", kind.param(), kind.format(stage.value)))
+                .into()
         };
         let move_button = |label: &'static str, hint: &'static str, step: i8, enabled| {
             Button::new()
@@ -110,11 +121,12 @@ fn stage_row(stage: &Stage, index: usize, count: usize, selected: bool, cx: &Vie
             action(if stage.enabled { "Bypass" } else { "Enable" }, cx.callback(move |()| Msg::Bypass(id)), false),
             action("Remove", cx.callback(move |()| Msg::Remove(id)), false),
         ));
-        parts.push(Border::new().padding(Thickness::new(6.0, 2.0, 6.0, 6.0)).content(column(vec![parameter, commands])));
+        parts.push(Border::new().padding(Thickness::new(6.0, 2.0, 6.0, 6.0)).content(column(vec![parameter, commands.into()])).into());
     }
     Border::new()
         .border_brush(if selected { ThemeBrush::Accent } else { ThemeBrush::CardStroke })
         .border_thickness(1.0)
         .corner_radius(6.0)
         .content(column(parts))
+        .into()
 }

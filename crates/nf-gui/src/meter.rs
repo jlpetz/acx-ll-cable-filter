@@ -112,6 +112,7 @@ pub(crate) fn bar(m: MeterSnapshot, track: f64) -> View {
                     .background(ThemeBrush::PrimaryText),
             )),
         )
+        .into()
 }
 
 #[cfg(test)]

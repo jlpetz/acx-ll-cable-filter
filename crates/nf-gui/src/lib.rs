@@ -4,7 +4,7 @@
 //!   settings and stops the engine (gui.md; `doc/dev/api/windows-reactor.md` for the API and its
 //!   pitfalls).
 //! - `window.rs` is the window and its state, `live.rs` the meters and the live readout (a child
-//!   component with its own 20 Hz waiter), `settings.rs` the JSON file and its saver thread,
+//!   component with its own 20 Hz timer), `settings.rs` the JSON file and its saver thread,
 //!   `devices.rs` the device pickers' items, `format.rs` every label, `meter.rs` the level bars,
 //!   `screen.rs` the window's size against the monitor's work area, and `widgets.rs` the shared
 //!   view pieces.
@@ -26,13 +26,15 @@ mod screen;
 mod settings;
 mod widgets;
 mod window;
+mod window_state;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use devices::picker_name;
 use llcable_control::voice::Engine;
-use windows_reactor::{App, ComponentTask, ComponentTaskStatus};
+pub use window_state::observe_minimized;
+use windows_reactor::App;
 
 /// Opens the window and runs until it closes. `settings_path` is the JSON settings file (created on
 /// first save). The engine is owned by the caller; the window starts and stops it.
@@ -52,8 +54,6 @@ pub fn run(engine: Arc<Engine>, settings_path: PathBuf) -> Result<(), String> {
         settings::Saver::spawn(settings_path, settings::SAVE_DEBOUNCE)
     };
     let start = window::Start {
-        #[cfg(test)]
-        isolated: false,
         engine: SharedEngine(Arc::clone(&engine)),
         settings: loaded.settings,
         warning: loaded.warning,
@@ -62,8 +62,7 @@ pub fn run(engine: Arc<Engine>, settings_path: PathBuf) -> Result<(), String> {
     let shown = App::run_component::<window::Window>(start).map_err(|e| e.to_string());
     // The last change is written before anything that could hang
     saver.finish();
-    // Reactor has no close-cancel, and a waiter may still hold an `Arc<Engine>` on a pool thread, so
-    // the last reference may drop there: stop explicitly rather than rely on `Drop` (pitfall 8).
+    // A pool task may still hold the engine while the window is closing.
     engine.stop();
     shown
 }
@@ -90,12 +89,6 @@ impl PartialEq for SharedEngine {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
-}
-
-/// Whether a waiter is still in flight. A delivered, cancelled or rejected one has ended its chain,
-/// and nothing arrives to re-arm it (windows-reactor.md pitfall 7).
-pub(crate) fn waiting(task: Option<&ComponentTask>) -> bool {
-    task.is_some_and(|t| matches!(t.status(), ComponentTaskStatus::Running | ComponentTaskStatus::Queued))
 }
 
 // `spawn_background` needs `Send` messages: the whole enum crosses from the thread pool.

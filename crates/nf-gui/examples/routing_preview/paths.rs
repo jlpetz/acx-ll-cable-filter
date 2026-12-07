@@ -2,7 +2,7 @@ use super::*;
 
 /// A source owns its shared chain. The indented lines are its individually processed sends into destination mixes.
 pub(super) fn paths(app: &Preview, cx: &ViewContext<Preview>) -> View {
-    let sources = StackPanel::new().spacing(8.0).keyed_children((0..SOURCES.len()).map(|s| (s, source_card(app, cx, s))));
+    let sources = StackPanel::new().spacing(8.0).keyed_children((0..SOURCES.len()).map(|s| keyed(s, source_card(app, cx, s))));
     let mixes = Grid::new().columns([GridLength::STAR; 3]).column_spacing(6.0).keyed_children(DESTS.iter().enumerate().map(|(d, dest)| {
         let inputs = (0..SOURCES.len()).filter(|&s| app.scene.connected(s, d)).count();
         let count = if inputs == 1 { "1 source".to_owned() } else { format!("{inputs} sources") };
@@ -18,14 +18,14 @@ pub(super) fn paths(app: &Preview, cx: &ViewContext<Preview>) -> View {
                 small(&count),
             )))
             .tooltip(DEST_INFO[d]);
-        (d, button)
+        keyed(d, button)
     }));
     column(vec![
         heading("Sources and sends").into(),
         muted("Select a source for shared processing, or a branch for effects on one send.").into(),
-        sources,
+        sources.into(),
         heading("Destination mixes").into(),
-        mixes,
+        mixes.into(),
     ])
 }
 
@@ -58,13 +58,13 @@ fn source_card(app: &Preview, cx: &ViewContext<Preview>, s: usize) -> View {
             .content(if editing { "Done" } else { "Edit sends" }),
     ));
     let destinations: Vec<_> = (0..DESTS.len()).filter(|&d| app.scene.connected(s, d)).collect();
-    let branches = if destinations.is_empty() {
+    let branches: View = if destinations.is_empty() {
         small("No connected sends").margin(Thickness::new(14.0, 0.0, 0.0, 0.0)).into()
     } else {
         let last = destinations.last().copied();
-        StackPanel::new().keyed_children(destinations.into_iter().map(|d| (d, send_branch(app, cx, s, d, Some(d) == last))))
+        StackPanel::new().keyed_children(destinations.into_iter().map(|d| keyed(d, send_branch(app, cx, s, d, Some(d) == last)))).into()
     };
-    let mut contents = vec![head, branches];
+    let mut contents = vec![head.into(), branches];
     if editing {
         let controls =
             Grid::new().columns([GridLength::STAR; 3]).column_spacing(4.0).keyed_children(DESTS.iter().enumerate().map(|(d, dest)| {
@@ -83,11 +83,11 @@ fn source_card(app: &Preview, cx: &ViewContext<Preview>, s: usize) -> View {
                             .text_wrapping(TextWrapping::Wrap),
                     )
                     .tooltip(label);
-                (d, button)
+                keyed(d, button)
             }));
-        contents.push(controls);
+        contents.push(controls.into());
     }
-    card(StackPanel::new().spacing(4.0).keyed_children(contents.into_iter().enumerate()))
+    card(StackPanel::new().spacing(4.0).children(contents).into())
 }
 
 fn send_branch(app: &Preview, cx: &ViewContext<Preview>, s: usize, d: usize, last: bool) -> View {
@@ -121,16 +121,20 @@ fn send_branch(app: &Preview, cx: &ViewContext<Preview>, s: usize, d: usize, las
             .vertical_alignment(VerticalAlignment::Center)
             .text_trimming(TextTrimming::CharacterEllipsis),
     ));
-    Grid::new().margin(Thickness::new(16.0, 0.0, 0.0, 0.0)).columns([GridLength::Pixel(14.0), GridLength::STAR]).children((
-        connector,
-        Button::new()
-            .grid_column(1)
-            .style(if selected { ButtonStyle::Default } else { ButtonStyle::Subtle })
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Stretch)
-            .automation_name(format!("Edit send from {} to {}", SOURCES[s], DESTS[d]))
-            .on_click(cx.callback(move |()| Msg::Select(scope)))
-            .content(label)
-            .tooltip(format!("{} → {}. {summary}", SOURCES[s], DESTS[d])),
-    ))
+    Grid::new()
+        .margin(Thickness::new(16.0, 0.0, 0.0, 0.0))
+        .columns([GridLength::Pixel(14.0), GridLength::STAR])
+        .children((
+            connector,
+            Button::new()
+                .grid_column(1)
+                .style(if selected { ButtonStyle::Default } else { ButtonStyle::Subtle })
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                .automation_name(format!("Edit send from {} to {}", SOURCES[s], DESTS[d]))
+                .on_click(cx.callback(move |()| Msg::Select(scope)))
+                .content(label)
+                .tooltip(format!("{} → {}. {summary}", SOURCES[s], DESTS[d])),
+        ))
+        .into()
 }

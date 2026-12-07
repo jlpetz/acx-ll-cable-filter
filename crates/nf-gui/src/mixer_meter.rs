@@ -55,7 +55,7 @@ fn lane(label: &str, name: &str, db: f32, palette: MeterPalette) -> View {
     let bar = segments.keyed_children((0..SEGMENTS).map(|cell| {
         let start_db = FLOOR_DB + cell as i32 * STEP_DB;
         let lit = db.is_finite() && db > FLOOR_DB as f32 && db >= start_db as f32;
-        (
+        keyed(
             cell,
             Border::new().grid_column(cell as i32).height(7.0).corner_radius(1.0).background(if lit {
                 colour(start_db, palette)
@@ -65,13 +65,20 @@ fn lane(label: &str, name: &str, db: f32, palette: MeterPalette) -> View {
         )
     }));
     let peak = peak_text(db);
-    Grid::new().columns([GridLength::Pixel(29.0), GridLength::STAR, GridLength::Pixel(71.0)]).column_spacing(4.0).children((
-        TextBlock::new().text(name).font_size(11.0).opacity(0.80),
-        Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(bar),
-        TextBlock::new().grid_column(2).horizontal_alignment(HorizontalAlignment::Right).text(&peak).font_size(11.0).automation_name(
-            format!("{label}, {name}, sample peak {peak}{}", if db.is_finite() && db >= 0.0 { " dBFS, full scale reached" } else { "" }),
-        ),
-    ))
+    Grid::new()
+        .columns([GridLength::Pixel(29.0), GridLength::STAR, GridLength::Pixel(71.0)])
+        .column_spacing(4.0)
+        .children((
+            TextBlock::new().text(name).font_size(11.0).opacity(0.80),
+            Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(bar),
+            TextBlock::new().grid_column(2).horizontal_alignment(HorizontalAlignment::Right).text(&peak).font_size(11.0).automation_name(
+                format!(
+                    "{label}, {name}, sample peak {peak}{}",
+                    if db.is_finite() && db >= 0.0 { " dBFS, full scale reached" } else { "" }
+                ),
+            ),
+        ))
+        .into()
 }
 
 fn highest(peaks: &[f32]) -> f32 {
@@ -86,13 +93,16 @@ pub fn strip(label: &str, peaks: &[f32], mode: MeterMode, palette: MeterPalette)
         ([mono], _) => lane(label, "M", *mono, palette),
         (_, MeterMode::Mono) => lane(label, "Max", highest(peaks), palette),
         ([left, right], _) => {
-            StackPanel::new().spacing(2.0).children((lane(label, "L", *left, palette), lane(label, "R", *right, palette)))
+            StackPanel::new().spacing(2.0).children((lane(label, "L", *left, palette), lane(label, "R", *right, palette))).into()
         }
-        (_, _) => StackPanel::new().spacing(2.0).children((
-            lane(label, "Ch 1", peaks[0], palette),
-            lane(label, "Ch 2", peaks[1], palette),
-            TextBlock::new().font_size(11.0).text(format!("{} channels · Highest peak {}", peaks.len(), peak_text(highest(peaks)))),
-        )),
+        (_, _) => StackPanel::new()
+            .spacing(2.0)
+            .children((
+                lane(label, "Ch 1", peaks[0], palette),
+                lane(label, "Ch 2", peaks[1], palette),
+                TextBlock::new().font_size(11.0).text(format!("{} channels · Highest peak {}", peaks.len(), peak_text(highest(peaks)))),
+            ))
+            .into(),
     }
 }
 
@@ -100,7 +110,8 @@ pub fn strip(label: &str, peaks: &[f32], mode: MeterMode, palette: MeterPalette)
 pub fn channel_detail(label: &str, peaks: &[f32], palette: MeterPalette) -> View {
     StackPanel::new()
         .spacing(2.0)
-        .keyed_children(peaks.iter().enumerate().map(|(index, &peak)| (index, lane(label, &(index + 1).to_string(), peak, palette))))
+        .keyed_children(peaks.iter().enumerate().map(|(index, &peak)| keyed(index, lane(label, &(index + 1).to_string(), peak, palette))))
+        .into()
 }
 
 #[cfg(test)]

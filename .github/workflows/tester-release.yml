@@ -29,6 +29,7 @@ jobs:
       - run: rustup toolchain install nightly-2026-11-15 --profile minimal
       # The downloadable build uses native speech stages. nf-ort is the optional ONNX evaluation backend.
       - run: cargo test --locked --workspace --exclude nf-ort
+      - run: cargo test --locked -p nf-gui --examples
       - run: 'python -m pip install --only-binary=:all: numpy soundfile soxr'
       - run: python -m unittest discover -s tools -p "test_*.py"
       - run: ./tools/test_cable_defaults.ps1
