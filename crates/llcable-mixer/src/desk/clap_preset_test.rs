@@ -30,10 +30,11 @@ fn check_transition(input: &str, output: &str, before: f32, after: f32, change: 
         let start = Instant::now();
         change();
         println!("Recorded action took {:?}", start.elapsed());
-        assert!(!recording.is_finished(), "The recording ended before the action completed");
-        recording.join().unwrap()
-    })
-    .unwrap();
+        let ended_early = recording.is_finished();
+        let take = recording.join().unwrap().expect("Independent playback and recording must succeed");
+        assert!(!ended_early, "The recording ended before the action completed ({} frames captured)", take.recording.len());
+        take
+    });
     assert_eq!((take.capture_gaps, take.playback_underruns), (0, 0));
     let first = take.recording.iter().position(|s| s.abs() > 0.01).expect("no recorded tone");
     let reference_power = 0.25f32.powi(2) / 2.;
