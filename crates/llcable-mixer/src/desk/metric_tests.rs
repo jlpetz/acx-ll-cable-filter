@@ -8,6 +8,24 @@ mod test_window;
 use test_window::Panel;
 
 #[test]
+fn starting_requires_a_send_but_an_unavailable_saved_device_can_still_report_its_error() {
+    use crate::patch::{Destination, Inventory, Settings, Source};
+
+    let mut settings = Settings::default();
+    let mut inv = Inventory { cables: vec![], outputs: vec![], sources: vec![] };
+    let stopped = super::stopped_route;
+    assert_eq!(stopped(&settings, None), (false, "Audio stopped"));
+    assert_eq!(stopped(&settings, Some(&inv)), (false, "No output devices found. Enable a cable or playback device, then refresh."));
+    inv.outputs.push(Destination { id: "speaker".into(), name: "Speaker".into(), cable: None });
+    assert_eq!(stopped(&settings, Some(&inv)), (false, "No sources found. Enable an input device, then refresh."));
+    inv.sources.push(Source { id: "mic".into(), label: "Mic".into(), owner: None, channels: 1 });
+    settings.toggle("offline speaker", "offline mic");
+    assert_eq!(stopped(&settings, Some(&inv)), (true, "Audio stopped"));
+    settings.toggle("offline speaker", "offline mic");
+    assert_eq!(stopped(&settings, Some(&inv)), (false, "Select a destination, then connect a source."));
+}
+
+#[test]
 fn windows_effects_show_each_endpoint_and_mode_even_if_one_query_fails() {
     let check = EffectsCheck::Complete(vec![
         (
@@ -137,6 +155,9 @@ fn apply_wiring_edits_on_installed_cables() {
     let baseline = state();
     assert!(baseline.iter().all(|s| !s.2), "Both cables must be available before this smoke test");
     let panel = Panel::launch(true);
+    let hint = "Select a destination, then connect a source.";
+    panel.wait_text(hint);
+    panel.wait_button_enabled("Start audio", false);
     panel.click("Wiring");
     for (action, output, apply, status, expected) in [
         ("Connect", 0, "Start audio", "Audio running", [(1, 0, true), (0, 0, false)]),
@@ -146,6 +167,10 @@ fn apply_wiring_edits_on_installed_cables() {
     ] {
         if !action.is_empty() {
             panel.click(&format!("{action} {} {}", source.label, cables[output].0));
+        }
+        if apply == "Start audio" {
+            panel.wait_gone(hint);
+            panel.wait_button_enabled("Start audio", true);
         }
         panel.click(apply);
         panel.wait_text(status);

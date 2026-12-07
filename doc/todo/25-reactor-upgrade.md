@@ -33,7 +33,9 @@ The dev-box suite passed 1,261 default workspace tests, 31 GUI example tests and
 
 ## Mixer or separate Simple mode
 
-The owner is undecided on v3. The framework upgrade can be tested with today's two apps. Our proposal for the first usability trial is the existing mixer with one short path from a microphone to a destination. A user who just wants a cable can open its diagnostics with no feed running. A mic user can add an echo reference or an effect to that first route, then add sources and destinations as needed. Try that workflow before introducing a mode switch.
+The owner is undecided on v3. On an empty profile the app opens to the cable control panel. During the dev-box trial it took three clicks to prepare a dry route: open **Mixer**, select **LLCable-A Out**, then choose **Connect** beside the recording source. **Start audio** runs it. Launching directly into the mixer saves the first click. The saved route contained one send and zero effects. The trial used a virtual recording endpoint in place of a physical mic. It exposed an empty stopped mixer with an enabled Start button. The stopped status now gives the next action and enables Start once there is a send. A saved route with a missing device can still surface the planner's specific error.
+
+Our proposal is to try this first route with a new user before introducing a mode switch. A cable-only user can stay on the opening control panel for diagnostics. A mic user can add an echo reference or an effect, then add sources and destinations as needed.
 
 If the trial calls for separate Simple and Advanced views, both can use the mixer's `llcable_audio::Session` and routing graph. A view change selects controls and leaves all running routes intact. Verify that recordings on two destinations continue across a switch.
 

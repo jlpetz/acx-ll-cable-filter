@@ -117,6 +117,18 @@ impl Panel {
         });
     }
 
+    pub(super) fn wait_button_enabled(&self, name: &str, enabled: bool) {
+        until(&format!("'{name}' enabled={enabled}"), || {
+            self.find(&self.window, UIA_NamePropertyId, name.into()).into_iter().find_map(|item| {
+                // SAFETY: query the button in our child window; its content text may have the same name.
+                unsafe {
+                    (item.CurrentControlType().ok()? == UIA_ButtonControlTypeId && item.CurrentIsEnabled().ok()?.as_bool() == enabled)
+                        .then_some(())
+                }
+            })
+        });
+    }
+
     pub(super) fn selected(&self, name: &str) -> String {
         let combo: IUIAutomationSelectionPattern = self.named(name, UIA_SelectionPatternId);
         // SAFETY: this is a single-selection picker. The test calls this only for a picker with a selected item.

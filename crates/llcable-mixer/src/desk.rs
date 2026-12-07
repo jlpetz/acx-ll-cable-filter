@@ -736,9 +736,6 @@ fn mixer(app: &Mixer, inv: &Inventory, cx: &ViewContext<Mixer>) -> View {
             }
         }
     }
-    if left.len() == 1 {
-        left.push(caption("No output devices found. Enable a cable or playback device, then refresh."));
-    }
     for id in app.settings.mixes.keys().filter(|id| !inv.outputs.iter().any(|c| c.id == **id)) {
         let key = id.clone();
         left.push(card(col(vec![
@@ -804,6 +801,22 @@ fn device_discovery_status(app: &Mixer) -> View {
     if app.refreshing { caption("Finding audio devices…") } else { Grid::new().into() }
 }
 
+fn stopped_route(settings: &crate::patch::Settings, inventory: Option<&Inventory>) -> (bool, &'static str) {
+    let Some(inv) = inventory else { return (false, "Audio stopped") };
+    // Keep saved sends startable even if a device is offline, so the route planner can identify it.
+    let connected = settings.mixes.values().any(|mix| !mix.sends.is_empty());
+    let status = if inv.outputs.is_empty() {
+        "No output devices found. Enable a cable or playback device, then refresh."
+    } else if connected {
+        "Audio stopped"
+    } else if inv.sources.is_empty() {
+        "No sources found. Enable an input device, then refresh."
+    } else {
+        "Select a destination, then connect a source."
+    };
+    (connected, status)
+}
+
 pub fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     let mut nav = Vec::new();
     for (page, label) in [(Page::Cables, "Cables"), (Page::Mixer, "Mixer"), (Page::Wiring, "Wiring"), (Page::Appearance, "Appearance")] {
@@ -818,11 +831,13 @@ pub fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
     if app.page == Page::Mixer || app.page == Page::Wiring || app.running() {
         let running = app.running();
         let dirty = app.changed();
+        let (can_start, stopped_status) = stopped_route(&app.settings, app.inventory.as_deref());
+        let can_change = if running { app.inventory.is_some() && (dirty || route_failure.is_some()) } else { can_start };
         let mut actions = vec![button(
             cx,
             if running { "Apply changes" } else { "Start audio" },
             !running || dirty,
-            !app.busy && app.measuring.is_none() && app.inventory.is_some() && (!running || dirty || route_failure.is_some()),
+            !app.busy && app.measuring.is_none() && can_change,
             || Msg::Start,
         )];
         if running {
@@ -845,7 +860,7 @@ pub fn view(app: &Mixer, cx: &ViewContext<Mixer>) -> View {
         } else if running {
             caption("Audio running")
         } else {
-            caption("Audio stopped")
+            caption(stopped_status)
         });
     }
     if let Some(error) = &app.discovery_error {

@@ -273,8 +273,8 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 ---
 
 ### 25. [gui] Move to Reactor 0.101 and simplify the first mixer route
-**Priority**: High before the Windows 11 trial | **Status**: both shipping GUIs run on Reactor 0.101. The audio dependencies and shared-capture timestamp fix have their own tested baseline. Both windows retain their existing settings and workflows.
+**Priority**: High before the Windows 11 trial | **Status**: both shipping GUIs run on Reactor 0.101. The mixer guides an empty profile through choosing a destination and connecting a source. The audio dependencies and shared-capture timestamp fix have their own tested baseline.
 
-**Next**: try one mic routed to one cable in the mixer before deciding whether it needs a separate Simple mode. On physical Windows 11, check wiring drags through a redraw and run the tester ZIP with real devices. Keep legacy available. Trial Inno after the clean ZIP install.
+**Next**: try one physical mic routed to one cable with a new user before deciding whether the mixer needs a separate Simple mode. On Windows 11, check wiring drags through a redraw and run the tester ZIP with real devices. Keep legacy available. Trial Inno after the clean ZIP install.
 
 **Detail**: `doc/todo/25-reactor-upgrade.md`
