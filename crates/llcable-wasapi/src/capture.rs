@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use wasapi::{
     AudioClient, BufferFlags, Device, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, TimingMode, WasapiError, WaveFormat,
     calculate_period_100ns,
@@ -6,6 +8,9 @@ use wasapi_windows::Win32::Media::Audio::{AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_
 use windows::Win32::Foundation::HANDLE;
 
 use crate::convert::{SampleFormat, to_stereo};
+
+mod position;
+pub use position::CapturePosition;
 
 const RATE: usize = 48_000;
 
@@ -31,6 +36,7 @@ pub struct Capture {
     encoding: SampleFormat,
     frames: usize,
     keepalive: Option<KeepAlive>,
+    position: Cell<CapturePosition>,
 }
 
 impl Capture {
@@ -117,7 +123,7 @@ impl Capture {
         let capture = unsafe { client.as_iaudioclient().GetService::<IAudioCaptureClient>()? };
         let frames = client.get_buffer_size()? as usize;
         let info = CaptureInfo { channels, period: if exclusive { frames } else { period }, exclusive };
-        Ok(Self { capture, event, client, info, encoding, frames, keepalive: None })
+        Ok(Self { capture, event, client, info, encoding, frames, keepalive: None, position: Cell::default() })
     }
 
     pub fn info(&self) -> CaptureInfo {
@@ -134,7 +140,9 @@ impl Capture {
             k.refill()?;
             k.client.start_stream()?;
         }
-        self.client.start_stream()
+        self.client.start_stream()?;
+        self.position.set(CapturePosition::default());
+        Ok(())
     }
     pub fn stop(&self) {
         let _ = self.client.stop_stream();
@@ -150,10 +158,13 @@ impl Capture {
         if let Some(k) = &self.keepalive {
             k.refill()?;
         }
-        let (mut buf, mut frames, mut flags, mut position) = (std::ptr::null_mut(), 0, 0, 0);
+        let (mut buf, mut frames, mut flags, mut position, mut qpc) = (std::ptr::null_mut(), 0, 0, 0, 0);
+        let geometry = (!self.info.exclusive).then_some((self.info.period as u32, self.frames as u32));
         // SAFETY: outputs are valid locals. This is the sole reader on the owning thread.
         // GetBuffer returns zero frames when shared capture has no outstanding packet.
-        if let Err(e) = unsafe { self.capture.GetBuffer(&mut buf, &mut frames, &mut flags, Some(&mut position), None) } {
+        if let Err(e) =
+            unsafe { self.capture.GetBuffer(&mut buf, &mut frames, &mut flags, Some(&mut position), geometry.map(|_| &raw mut qpc)) }
+        {
             // An exclusive driver can signal its event without a complete packet. Wait for its next event.
             if self.info.exclusive && e.code() == AUDCLNT_E_BUFFER_ERROR {
                 return Ok(None);
@@ -184,6 +195,8 @@ impl Capture {
         unsafe {
             self.capture.ReleaseBuffer(frames as u32)?;
         }
+        let stamp = (!flags.timestamp_error).then_some(qpc);
+        let position = self.position.get_mut().resolve(position, frames as u32, stamp, flags.data_discontinuity, geometry);
         Ok(Some(Packet { frames, position: (!flags.timestamp_error).then_some(position), discontinuity: flags.data_discontinuity }))
     }
 }

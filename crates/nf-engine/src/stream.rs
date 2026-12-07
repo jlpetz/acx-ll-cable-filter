@@ -12,6 +12,9 @@
 //! latency-test thread). The per-packet methods (`read_packet`, `padding`, `write`, `clock`)
 //! don't allocate; a failed call returns the raw HRESULT.
 
+use std::cell::Cell;
+
+use llcable_wasapi::CapturePosition;
 use nf_core::{BLOCK, SAMPLE_RATE};
 use wasapi::{
     AudioCaptureClient, AudioClient, AudioClientProperties, AudioClock, AudioRenderClient, AudioSessionControl, BufferFlags, Device,
@@ -196,6 +199,8 @@ pub(crate) struct CaptureStream {
     channels: usize,
     raw: Box<[u8]>,
     max_frames: usize,
+    buffer_frames: u32,
+    position: Cell<CapturePosition>,
     pub(crate) info: OpenInfo,
 }
 
@@ -313,10 +318,10 @@ impl CaptureStream {
         let event = if events { Some(client.set_get_eventhandle()?) } else { None };
         let capture = client.get_audiocaptureclient()?;
         let session = session_without_ducking(&client);
-        let buffer = client.get_buffer_size()? as usize;
+        let buffer_frames = client.get_buffer_size()?;
         let block_align = fmt.get_blockalign() as usize;
         // A packet never exceeds the buffer; twice is the crate tests' margin.
-        let max_frames = (2 * buffer).max(BLOCK);
+        let max_frames = (2 * buffer_frames as usize).max(BLOCK);
         Ok(Self {
             client,
             capture,
@@ -326,6 +331,8 @@ impl CaptureStream {
             channels: fmt.get_nchannels().max(1) as usize,
             raw: vec![0u8; max_frames * block_align].into_boxed_slice(),
             max_frames,
+            buffer_frames,
+            position: Cell::default(),
             info,
         })
     }
@@ -336,7 +343,9 @@ impl CaptureStream {
     }
 
     pub(crate) fn start(&self) -> Result<(), Hr> {
-        self.client.start_stream().map_err(hr)
+        self.client.start_stream().map_err(hr)?;
+        self.position.set(CapturePosition::default());
+        Ok(())
     }
 
     pub(crate) fn stop(&self) {
@@ -382,12 +391,10 @@ impl CaptureSource for CaptureStream {
         } else {
             to_mono(self.format, self.channels, &self.raw, dst);
         }
-        Ok(Some(Packet {
-            frames: n,
-            device_pos: info.index,
-            qpc_hns: (!info.flags.timestamp_error).then_some(info.timestamp),
-            discontinuity: info.flags.data_discontinuity,
-        }))
+        let geometry = self.info.exclusive.is_none().then_some((self.info.period_frames as u32, self.buffer_frames));
+        let qpc_hns = (!info.flags.timestamp_error).then_some(info.timestamp);
+        let device_pos = self.position.get_mut().resolve(info.index, frames, qpc_hns, info.flags.data_discontinuity, geometry);
+        Ok(Some(Packet { frames: n, device_pos, qpc_hns, discontinuity: info.flags.data_discontinuity }))
     }
 }
 

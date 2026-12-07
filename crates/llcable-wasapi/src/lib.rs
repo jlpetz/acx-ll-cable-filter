@@ -3,7 +3,7 @@ mod capture;
 pub mod convert;
 mod render;
 pub mod sched;
-pub use capture::{Capture, CaptureInfo, Packet};
+pub use capture::{Capture, CaptureInfo, CapturePosition, Packet};
 pub use render::Playback;
 
 /// Borrow the kernel event for a Win32 wait. The WASAPI handle keeps ownership.

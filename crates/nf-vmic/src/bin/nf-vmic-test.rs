@@ -29,8 +29,9 @@
 //!   frame from the feed's publication to its receipt (the host's QPC when GetBuffer returned its packet, and the frame's
 //!   device time: GetBuffer's device QPC position plus its place in the packet), and checks that its own stream read the
 //!   ring rather than a secondary's late copy; [`nf_vmic::latency`] has the arithmetic.
-//! - `stamps` records a capture endpoint and, after each GetBuffer, reads the driver's capture-timestamp trace from STATS, to
-//!   set the device time the client sees beside the packet times the driver gave ACX (TODO 19).
+//! - `stamps` records a capture endpoint alongside a worker sampling the driver's capture-timestamp trace. Each WASAPI
+//!   stamp is compared with the driver's packet grid in its own Start/Stop interval (TODO 19). Unexplained offsets fail.
+//!   Incomplete coverage, including the observed split shared-buffer tail with repeated positions, is inconclusive.
 //!
 //! A cable's control device admits SYSTEM and Administrators only (D1 keeps the spike's SDDL): run it elevated. The owner runs it
 //! (CLAUDE.md); no test starts it. Its feed loop prints a status line a second, which formats and allocates: a test tool's
@@ -43,6 +44,8 @@
 mod communications;
 #[path = "nf-vmic-test/formats.rs"]
 mod formats;
+#[path = "nf-vmic-test/stamp_trace.rs"]
+mod stamp_trace;
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -204,20 +207,17 @@ nf-vmic-test: the driver's app-fed capture ring (TODO 19, spike check 4). Run it
       endpoint: a capture stream already running holds the ring's reader slot, and unless it shares this one's driver stream
       (shared, the same mode) this one gets the ring's audio late, as a secondary (a check fails).
   nf-vmic-test stamps [--path PATH] [--packets N] [--resumes N] [--period-frames N] [--mode raw|default|communications]
-                      [--mic low-latency|call | --device NAME] [--exclusive]
-      Record the capture endpoint (as latency does; no ring needed) for N packets (default 200) past a 0.5 s warm-up, then
-      stop and start the same client N times (--resumes, default 8), recording 4 packets after each: each Stop waits 30%
-      to 170% of a packet after the last read (past 100%, the driver completes a packet the client hasn't read), each
-      pause lasts 3 to 50 ms. After each GetBuffer it reads the driver's capture-timestamp trace from STATS, and prints
-      the client's device time minus the packet start the driver last answered GetCapturePacket with, minus the
-      completion time it last notified (any capture stream's: run one), and minus the query's own time, the calls per
-      packet, the last rows, and each resume's first two packets beside the driver's notifications. A stamp off the
-      driver's packet grid among a resume's leading packets, before the first the driver stamped after that Start (the
-      shared engine's own, or one left unread at Stop), is Windows': left out and listed. PASS: every packet has a device
-      time, each of the driver's stamps steps by its packet's length while the stream runs (by device position) and,
-      across each resume, by at least the frames between; FAIL otherwise, or for any other stamp off the grid (in the
-      first run, or after the driver's first packet since a Start: listed with its offset); INCONCLUSIVE when a resume's
-      step couldn't be compared, or the grid couldn't be found from the first run's notifications (too few packets).
+                      [--mic low-latency|call | --device NAME] [--exclusive] [--verbose]
+      Run with one capture stream on the cable (the driver's trace covers any capture stream). Record N packets (default
+      200) after a 0.5 s warm-up, then four packets after each Stop/Start (--resumes, default 8). The pre-Stop waits
+      vary from 30% to 170% of the negotiated period. The requested pauses vary from 3 to 50 ms.
+      A worker samples driver STATS after buffers are released. A row uses the first subsequent sample in that run.
+      Compare WASAPI device and receipt times with the driver's query and notification times. Leading Windows-stamped
+      packets after Start are reported separately. FAIL for missing device time, unexplained off-grid stamps, wrong
+      timestamp steps or overlapping driver timestamps across a restart. INCONCLUSIVE for insufficient trace or restart
+      coverage, a capture-position gap inside a run, or a recognized split shared-buffer tail with repeated positions.
+      PASS requires verifiable driver timestamp steps within the run and across every requested restart.
+      --verbose prints every packet's raw position, length, flags and timing, its matched notification and worker IO timing.
   nf-vmic-test formats [--path PATH] [--mic low-latency|call] [--tap | --shared-pcm24]
       On an idle cable, start one exclusive endpoint, try the opposite format on its peer, and retry in the matching
       format with the first stream still running. Run both open orders and both formats. Compare the received stereo
@@ -2508,6 +2508,7 @@ struct Capture {
     capture: IAudioCaptureClient,
     event: Handle,
     volume: Option<Volume>,
+    loss_position: llcable_wasapi::CapturePosition,
     next_index: Option<u64>,
     frames: u64,
     packets: u64,
@@ -2582,6 +2583,7 @@ impl Capture {
             capture,
             event,
             volume,
+            loss_position: Default::default(),
             next_index: None,
             frames: 0,
             packets: 0,
@@ -2634,8 +2636,14 @@ impl Capture {
         self.opened.client.start_stream().map_err(|e| Refusal::at("Start", e))
     }
 
-    fn stop(&self) {
-        let _ = self.opened.client.stop_stream();
+    fn stop(&mut self) {
+        let _ = self.stop_checked();
+    }
+
+    fn stop_checked(&mut self) -> Result<(), String> {
+        self.opened.client.stop_stream().map_err(werr)?;
+        self.loss_position = Default::default();
+        Ok(())
     }
 
     /// Waits for the stream's event (2 s at most), then hands every packet that's ready to `on_packet`, straight from the
@@ -2663,20 +2671,23 @@ impl Capture {
             }
             self.packets += 1;
             self.frames += u64::from(frames);
-            if let Some(expect) = self.next_index
-                && position > expect
-            {
-                self.lost_frames += position - expect;
-            }
-            // The stream's first packet may carry the discontinuity flag (the engine's start, not a glitch: inference from
-            // reports of it, not checked on this endpoint), so only later ones count.
-            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && self.next_index.is_some() {
-                self.discontinuities += 1;
-            }
-            self.next_index = Some(position + u64::from(frames));
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             let qpc_hns = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0).then_some(qpc);
+            // Keep GetBuffer's raw position for the timestamp probe. Losses use the first frame actually delivered.
+            let geometry = self.opened.engine_period.map(|p| (p, self.opened.buffer_frames));
+            let first = self.loss_position.resolve(position, frames, qpc_hns, discontinuity, geometry);
+            if let Some(expect) = self.next_index
+                && first > expect
+            {
+                self.lost_frames += first - expect;
+            }
+            // The stream's first packet may carry the discontinuity flag (the engine's start, not a glitch: inference from
+            // reports of it, not checked on this endpoint), so only later ones count.
+            if discontinuity && self.next_index.is_some() {
+                self.discontinuities += 1;
+            }
+            self.next_index = Some(first.saturating_add(u64::from(frames)));
             self.silent_packets += u64::from(silent);
             let bytes = if silent {
                 &[][..]
@@ -4078,11 +4089,13 @@ fn latency_feed(
     Ok((end, window))
 }
 
-/// One stamps packet: GetBuffer's times and device position beside the driver's capture-timestamp trace, read from STATS
-/// just after. `segment` counts the Stop/Start cycles before it (0: the first run).
-#[derive(Clone, Copy)]
+/// One stamps packet: GetBuffer's times and device position beside the earliest worker STATS observation taken after
+/// release within the same Start/Stop interval. `segment` counts the Stop/Start cycles before it (0: the first run).
+#[derive(Clone, Copy, Default)]
 struct StampRow {
     host_qpc: u64,
+    stats_qpc: u64,
+    stats_ticks: u64,
     device_hns: Option<u64>,
     position: u64,
     frames: u32,
@@ -4094,17 +4107,21 @@ struct StampRow {
     /// stamped then, not with the driver's time; the next packet, the driver's, can be stamped earlier than it (TODO 22's
     /// question).
     windows_stamped: bool,
+    /// The second piece of a split shared-client buffer tail. Its first-frame time advances by the first piece's length
+    /// but WASAPI repeats the first piece's position. This leaves capture continuity unverified.
+    shared_fragment: bool,
     /// A packet the driver completed before the Stop, handed out after Start with the driver's stamp (a shared engine's
     /// buffered packets; measured 2026-11-23): on the time line before the pause, so checked with the run before.
     late: bool,
     /// A stamp off the driver's packet grid where no resume explains it (in the first run, or in a later one after the
     /// first packet the driver stamped since its Start; Astra's review, 2026-11-24): how far it is from the nearest packet
     /// start the driver had notified, at or before its latest notification (100 ns units, later positive; past the latest,
-    /// from it). Fails stamps, and stays in the steps checked (nothing shows it isn't the driver's). Only where the packet
+    /// from it). A recognized shared-buffer continuation gets its own classification. Other off-grid stamps fail. Only where the packet
     /// length is known: with no grid to place a stamp, it isn't evidence against the driver.
     unexplained: Option<i64>,
     /// Windows flagged the packet AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY (a client that fell behind, or a stream's start).
     discontinuity: bool,
+    silent: bool,
     trace: CaptureTrace,
 }
 
@@ -4115,13 +4132,14 @@ const RESUME_WAITS_PERCENT: [u64; 8] = [30, 40, 50, 60, 70, 80, 130, 170];
 /// How long each resume holds the stream stopped (ms), in turn.
 const RESUME_PAUSES_MS: [u64; 8] = [3, 4, 5, 6, 7, 8, 20, 50];
 /// One of stamps' Stop/Starts: the wait after the last read, the pause, whether a packet the driver completed was left
-/// unread when Stop returned (the trace's latest notification isn't the client's last packet's), that notification's time
+/// unread when Stop returned (the trace's latest notification is beyond the client's last packet), that notification's time
 /// (100 ns units), and the QPC just before Start.
 struct Resume {
     wait_hns: u64,
     pause_ms: u64,
-    pending: bool,
+    pending: Option<bool>,
     stop_notify_hns: i64,
+    stop_qpc: u64,
     start_qpc: u64,
 }
 /// Packets recorded after each resume.
@@ -4137,7 +4155,7 @@ struct StepCheck {
     checked: usize,
     /// Of them, steps across a Stop/Start (each resume's at most once: the verdict wants one per resume).
     across: usize,
-    /// Inside one run: stamps that didn't step by the first packet's length (index of the second row).
+    /// Inside one run: stamps that didn't step by the first packet's length, or went backwards across a gap.
     wrong: Vec<usize>,
     /// Across a Stop/Start: stamps that stepped by less than the frames between (a resumed stamp overlapping).
     overlapping: Vec<usize>,
@@ -4145,6 +4163,10 @@ struct StepCheck {
     no_time: usize,
     /// Steps not checked: in a run, the positions didn't follow on (frames lost); across a resume, the position went back.
     gaps: usize,
+    /// Position gaps within one uninterrupted capture segment and driver timeline (not movement across a Stop/Start).
+    in_run_gaps: usize,
+    /// Rows whose WASAPI stamp is inside a split shared-buffer tail, with a repeated position.
+    shared_fragments: Vec<usize>,
     /// A resume's leading packets whose stamp the driver didn't give ([`StampRow::windows_stamped`]): left out.
     windows_stamped: usize,
     /// Stamps off the driver's grid that no resume explains ([`StampRow::unexplained`]): the row's index and its offset
@@ -4162,12 +4184,14 @@ struct StepCheck {
 /// which packets follow on), and across a Stop/Start by at least the frames between the last packet before it and the
 /// first after (by the pause too, as the time line paused with it; the frames between include any packet left out). A
 /// packet from before the Stop handed out after Start ([`StampRow::late`]) is on the time line of the run before. Only a
-/// resume's leading packets Windows stamped are left out; an off-grid stamp anywhere else is listed, to fail.
+/// resume's leading packets Windows stamped are skipped; shared-buffer continuations are checked against their first
+/// piece. All other off-grid stamps fail.
 fn check_steps(rows: &[StampRow]) -> StepCheck {
     let line = |r: &StampRow| r.segment - u32::from(r.late && r.segment > 0);
     let mut c = StepCheck {
         no_time: rows.iter().filter(|r| r.device_hns.is_none()).count(),
         windows_stamped: rows.iter().filter(|r| r.windows_stamped).count(),
+        shared_fragments: rows.iter().enumerate().filter_map(|(i, r)| r.shared_fragment.then_some(i)).collect(),
         unexplained: rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.unexplained?))).collect(),
         ..Default::default()
     };
@@ -4179,13 +4203,17 @@ fn check_steps(rows: &[StampRow]) -> StepCheck {
             c.backward.push(i + 1);
         }
     }
-    let kept: Vec<(usize, &StampRow)> = rows.iter().enumerate().filter(|(_, r)| !r.windows_stamped).collect();
+    let kept: Vec<(usize, &StampRow)> = rows.iter().enumerate().filter(|(_, r)| !r.windows_stamped && !r.shared_fragment).collect();
     for w in kept.windows(2) {
-        let ((_, a), (i, b)) = (w[0], w[1]);
+        let ((j, a), (i, b)) = (w[0], w[1]);
         let (Some(ta), Some(tb)) = (a.device_hns, b.device_hns) else { continue };
+        // A shared tail has one driver-grid stamp and two buffers. Its successor must follow the combined duration.
+        let continuation = rows.get(j + 1).filter(|r| r.shared_fragment);
+        let frames = u64::from(a.frames) + continuation.map_or(0, |r| u64::from(r.frames));
+        let went_back = tb < continuation.and_then(|r| r.device_hns).unwrap_or(ta);
         let step = tb as i64 - ta as i64;
         if line(a) != line(b) {
-            let Some(between) = b.position.checked_sub(a.position).filter(|&d| d >= u64::from(a.frames)) else {
+            let Some(between) = b.position.checked_sub(a.position).filter(|&d| d >= frames) else {
                 c.gaps += 1;
                 continue;
             };
@@ -4196,14 +4224,20 @@ fn check_steps(rows: &[StampRow]) -> StepCheck {
             }
             continue;
         }
-        if b.position != a.position + u64::from(a.frames) {
+        if b.position != a.position + frames {
             c.gaps += 1;
+            if a.segment == b.segment {
+                c.in_run_gaps += 1;
+                if went_back {
+                    c.wrong.push(i);
+                }
+            }
             continue;
         }
         c.checked += 1;
-        if b.discontinuity {
+        if b.discontinuity && !went_back {
             c.flagged.push(i);
-        } else if (step - hns(u64::from(a.frames))).abs() > STAMP_SLACK_HNS {
+        } else if (step - hns(frames)).abs() > STAMP_SLACK_HNS {
             c.wrong.push(i);
         }
     }
@@ -4216,6 +4250,7 @@ fn check_steps(rows: &[StampRow]) -> StepCheck {
 fn stamps(args: &[String]) -> Result<Verdict, String> {
     let valued = ["--path", "--packets", "--period-frames", "--mode", "--mic", "--device", "--resumes"];
     let o = Opts::parse(args, &valued, &["--exclusive", "--verbose"])?;
+    let verbose = o.flag("--verbose");
     let packets: usize = o.value("--packets", 200)?;
     if !(1..=100_000).contains(&packets) {
         return Err(format!("--packets {packets}: from 1 to 100000"));
@@ -4240,61 +4275,70 @@ fn stamps(args: &[String]) -> Result<Verdict, String> {
     println!("recording {:?}: {}", endpoint.name, capture.describe());
     let mut rows = Vec::with_capacity(packets + resumes * RESUME_PACKETS);
     let mut done: Vec<Resume> = Vec::with_capacity(resumes);
-    // The last packet read, recorded or not (a drain reads on past the rows wanted): its receipt, device time and frames.
-    let mut last_read: Option<(u64, Option<u64>, u32)> = None;
-    let mut error = None;
+    let sampler = stamp_trace::Sampler::new(cable)?;
+    let audio_priority = ProAudio::join();
     let warm_until = Instant::now() + Duration::from_millis(500);
+    let period_hns = u64::from(capture.opened.period_frames()) * 10_000_000 / u64::from(protocol::SAMPLE_RATE);
     for segment in 0..=resumes {
-        if segment > 0 {
-            // The same client, stopped and started again without a Reset: its device position carries on. The wait runs from
-            // the last read's receipt; then whether the driver notified a packet after the client's last one.
-            let k = (segment - 1) % RESUME_WAITS_PERCENT.len();
-            let (receipt, last_hns, frames) = last_read.ok_or("stamps: no packet read before a resume")?;
-            let wait_hns = u64::from(frames) * 10_000_000 / u64::from(protocol::SAMPLE_RATE) * RESUME_WAITS_PERCENT[k] / 100;
+        sampler.start()?;
+        if let Some(resume) = done.last_mut() {
+            resume.start_qpc = qpc_now();
+        }
+        capture.start()?;
+        let from = rows.len();
+        let want = from + if segment == 0 { packets } else { RESUME_PACKETS };
+        // The last packet drained, including any beyond the rows wanted, is the one the pre-Stop wait runs from.
+        let mut last_read = None;
+        while rows.len() < want {
+            capture.read_packets(|p| {
+                last_read = Some((p.host_qpc, p.qpc_hns, p.frames));
+                if (segment == 0 && Instant::now() < warm_until) || rows.len() >= want {
+                    return;
+                }
+                rows.push(StampRow {
+                    host_qpc: p.host_qpc,
+                    device_hns: p.qpc_hns,
+                    position: p.position,
+                    frames: p.frames,
+                    segment: segment as u32,
+                    discontinuity: p.discontinuity,
+                    silent: p.silent,
+                    ..StampRow::default()
+                });
+            })?;
+            sampler.released(rows.len() - from);
+        }
+        let (receipt, last_hns, frames) = last_read.ok_or("stamps: no packet read")?;
+        let k = segment % RESUME_WAITS_PERCENT.len();
+        let wait_hns = period_hns * RESUME_WAITS_PERCENT[k] / 100;
+        if segment < resumes {
             let until = receipt + wait_hns * frequency / 10_000_000;
             while qpc_now() < until {
                 std::hint::spin_loop();
             }
-            capture.stop();
-            let latest = latency::qpc_to_hns(read_stats(&device)?.capture_trace.last_notify_qpc, frequency);
-            let pending = last_hns.is_some_and(|d| (latest - d as i64).abs() > STAMP_SLACK_HNS);
-            std::thread::sleep(Duration::from_millis(RESUME_PAUSES_MS[k]));
-            done.push(Resume { wait_hns, pause_ms: RESUME_PAUSES_MS[k], pending, stop_notify_hns: latest, start_qpc: qpc_now() });
         }
-        capture.start()?;
-        let want = rows.len() + if segment == 0 { packets } else { RESUME_PACKETS };
-        while rows.len() < want && error.is_none() {
-            capture.read_packets(|p| {
-                last_read = Some((p.host_qpc, p.qpc_hns, p.frames));
-                if (segment == 0 && Instant::now() < warm_until) || rows.len() >= want || error.is_some() {
-                    return;
-                }
-                match device.stats() {
-                    Ok(s) => rows.push(StampRow {
-                        host_qpc: p.host_qpc,
-                        device_hns: p.qpc_hns,
-                        position: p.position,
-                        frames: p.frames,
-                        segment: segment as u32,
-                        windows_stamped: false,
-                        late: false,
-                        unexplained: None,
-                        discontinuity: p.discontinuity,
-                        trace: s.capture_trace,
-                    }),
-                    Err(e) => error = Some(format!("STATS: {e}")),
-                }
-            })?;
-        }
-        if error.is_some() {
-            break;
+        capture.stop_checked()?;
+        let stop_qpc = qpc_now();
+        let stopped_at = Instant::now();
+        let Some(stopped) = sampler.finish(&mut rows[from..])? else {
+            println!("INCONCLUSIVE: no usable post-release driver trace for run {segment} before the next Start");
+            return Ok(Verdict::Inconclusive);
+        };
+        if segment < resumes {
+            let latest = latency::qpc_to_hns(stopped.last_notify_qpc, frequency);
+            let pending = last_hns.map(|d| unread_after(latest, d, frames));
+            let pause_ms = RESUME_PAUSES_MS[k];
+            thread::sleep(Duration::from_millis(pause_ms).saturating_sub(stopped_at.elapsed()));
+            done.push(Resume { wait_hns, pause_ms, pending, stop_notify_hns: latest, stop_qpc, start_qpc: 0 });
         }
     }
-    capture.stop();
-    if let Some(e) = error {
-        return Err(e);
-    }
+    drop(audio_priority);
     let grid = classify_stamps(&mut rows, &done, frequency);
+    if let Some(packet_hns) = grid
+        && !capture.opened.exclusive
+    {
+        classify_shared_fragments(&mut rows, packet_hns, capture.opened.period_frames(), capture.opened.buffer_frames, frequency);
+    }
     print_stamps(&rows, frequency);
     match grid {
         Some(p) => println!("the driver's packet grid, from the first run's notifications: {:.4} ms", p as f64 / 10_000.0),
@@ -4303,33 +4347,38 @@ fn stamps(args: &[String]) -> Result<Verdict, String> {
              notification): a stamp is the driver's only at its latest notification or the one at Stop, and no other is judged"
         ),
     }
-    if o.flag("--verbose") {
-        // Each resume's rows and the one before: run, device position, frames, device time and receipt (ms from the first).
+    if verbose {
         let hns = |qpc: u64| latency::qpc_to_hns(qpc, frequency) as f64;
-        let base = rows.first().and_then(|r| r.device_hns).unwrap_or(0) as f64;
+        let base = rows.iter().find_map(|r| r.device_hns).unwrap_or(0) as f64;
+        println!("packet trace: device, receipt, notify and worker IO start in ms from the first device stamp; worker IO duration in ms");
         for (i, r) in rows.iter().enumerate() {
-            if r.segment > 0 || rows.get(i + 1).is_some_and(|n| n.segment > 0) {
-                let dev = r.device_hns.map_or("none".to_string(), |d| format!("{:.4}", (d as f64 - base) / 10_000.0));
-                let rec = (hns(r.host_qpc) - base) / 10_000.0;
-                let drv = (hns(r.trace.last_notify_qpc) - base) / 10_000.0;
-                println!(
-                    "    row {i:>4} run {:>2} position {:>9} frames {:>4} device {dev:>12} receipt {rec:>12.4} driver's latest {drv:>12.4}{}",
-                    r.segment,
-                    r.position,
-                    r.frames,
-                    if r.discontinuity { " DISCONTINUITY" } else { "" }
-                );
-            }
+            let dev = r.device_hns.map_or("none".to_string(), |d| format!("{:.4}", (d as f64 - base) / 10_000.0));
+            let rec = (hns(r.host_qpc) - base) / 10_000.0;
+            let drv = (hns(r.trace.last_notify_qpc) - base) / 10_000.0;
+            let io_start = (hns(r.stats_qpc) - base) / 10_000.0;
+            let stats_ms = hns(r.stats_ticks) / 10_000.0;
+            println!(
+                "    row {i:>4} run {:>2} position {:>9} frames {:>4} device {dev:>12} receipt {rec:>12.4} \
+                 notify {} at {drv:>12.4} worker IO at {io_start:>12.4} took {stats_ms:.4}{}{}{}",
+                r.segment,
+                r.position,
+                r.frames,
+                r.trace.last_notify_packet,
+                if r.discontinuity { " DISCONTINUITY" } else { "" },
+                if r.silent { " SILENT" } else { "" },
+                if r.device_hns.is_none() { " TIMESTAMP_ERROR" } else { "" }
+            );
         }
     }
     print_resumes(&rows, &done, frequency);
     let c = check_steps(&rows);
-    let (pending, backs) = (done.iter().filter(|r| r.pending).count(), c.backward.iter().filter(|&&i| rows[i - 1].windows_stamped).count());
+    let pending = done.iter().filter(|r| r.pending == Some(true)).count();
+    let backs = c.backward.iter().filter(|&&i| rows[i - 1].windows_stamped).count();
     println!(
-        "steps: {} of the driver's checked ({} across a resume, of {} resumes), {} in a run that weren't a packet's length, \
+        "steps: {} of the driver's checked ({} across a resume, of {} resumes), {} incorrect or backwards inside a run, \
          {} across a resume short of the frames between, {} packets without a device time, {} not checked (positions not \
          following on), {} of a resume's leading packets stamped by Windows, not the driver (left out), {} off the driver's \
-         packet grid where no resume explains it, {} stamps earlier than the packet before",
+         packet grid unexplained, {} shared-buffer continuations with repeated positions, {} stamps earlier than the packet before",
         c.checked,
         c.across,
         done.len(),
@@ -4339,11 +4388,12 @@ fn stamps(args: &[String]) -> Result<Verdict, String> {
         c.gaps,
         c.windows_stamped,
         c.unexplained.len(),
+        c.shared_fragments.len(),
         c.backward.len()
     );
     // A step's two packets: the row before (`kept`: the last the driver stamped, as check_steps compares) and this one.
     let at = |i: usize, kept: bool| {
-        let a = rows[..i].iter().rev().find(|r| !(kept && r.windows_stamped)).unwrap_or(&rows[i - 1]);
+        let a = rows[..i].iter().rev().find(|r| !(kept && (r.windows_stamped || r.shared_fragment))).unwrap_or(&rows[i - 1]);
         let b = &rows[i];
         let step = b.device_hns.unwrap_or(0) as f64 - a.device_hns.unwrap_or(0) as f64;
         let frames = b.position.saturating_sub(a.position);
@@ -4364,6 +4414,14 @@ fn stamps(args: &[String]) -> Result<Verdict, String> {
             off as f64 / 10_000.0
         );
     }
+    for &i in c.shared_fragments.iter().take(12) {
+        let (head, tail) = (&rows[i - 1], &rows[i]);
+        println!(
+            "    packet {i} (run {}): shared-buffer tail {} + {} frames, first-frame stamp advanced by {} frames, \
+             WASAPI repeated position {}; capture continuity unverified",
+            tail.segment, head.frames, tail.frames, head.frames, tail.position
+        );
+    }
     for &i in c.backward.iter().filter(|&&i| rows[i - 1].windows_stamped).take(12) {
         println!("{} (the packet before stamped by Windows: a step back the client saw)", at(i, false));
     }
@@ -4375,8 +4433,18 @@ fn stamps(args: &[String]) -> Result<Verdict, String> {
         );
     }
     let (verdict, line) = stamps_verdict(&c, rows.len(), done.len(), pending, grid.is_some());
+    if matches!(verdict, Verdict::Pass) && done.iter().any(|r| r.pending.is_none()) {
+        println!("INCONCLUSIVE: a last read before Stop had no device time; unread-packet coverage is unknown");
+        return Ok(Verdict::Inconclusive);
+    }
     println!("{line}");
     Ok(verdict)
+}
+
+/// Whether a notified packet starts beyond the last frame delivered. A split WASAPI tail can start inside a driver packet.
+fn unread_after(notify_hns: i64, device_hns: u64, frames: u32) -> bool {
+    let last_frame_hns = i64::from(frames.saturating_sub(1)) * 10_000_000 / i64::from(protocol::SAMPLE_RATE);
+    notify_hns > device_hns as i64 + last_frame_hns + STAMP_SLACK_HNS
 }
 
 /// stamps' verdict and its line, from [`check_steps`]' counts over `packets` rows and `resumes` resumes (`pending` of them
@@ -4385,9 +4453,9 @@ fn stamps(args: &[String]) -> Result<Verdict, String> {
 fn stamps_verdict(c: &StepCheck, packets: usize, resumes: usize, pending: usize, grid: bool) -> (Verdict, String) {
     let failures: Vec<String> = [
         (c.no_time, "packets without a device time"),
-        (c.wrong.len(), "steps in a run that weren't a packet's length"),
+        (c.wrong.len(), "steps in a run with an incorrect or backwards timestamp"),
         (c.overlapping.len(), "steps across a resume short of the frames between"),
-        (c.unexplained.len(), "stamps off the driver's packet grid that no resume explains"),
+        (c.unexplained.len(), "unexplained stamps off the driver's packet grid"),
     ]
     .into_iter()
     .filter(|&(n, _)| n > 0)
@@ -4403,6 +4471,14 @@ fn stamps_verdict(c: &StepCheck, packets: usize, resumes: usize, pending: usize,
         let line = format!(
             "INCONCLUSIVE: {} of {resumes} resumes' steps compared (the rest: positions going back, or no packet the driver stamped)",
             c.across
+        );
+        (Verdict::Inconclusive, line)
+    } else if !c.shared_fragments.is_empty() || c.in_run_gaps > 0 {
+        let line = format!(
+            "INCONCLUSIVE: capture continuity unverified ({} shared-buffer continuations with repeated positions, {} \
+             other position gaps within a run)",
+            c.shared_fragments.len(),
+            c.in_run_gaps
         );
         (Verdict::Inconclusive, line)
     } else if c.checked + 1 < packets / 2 {
@@ -4421,7 +4497,7 @@ fn stamps_verdict(c: &StepCheck, packets: usize, resumes: usize, pending: usize,
 }
 
 /// Whose stamp each packet carries, by the driver's packet grid (its packet length from the first run's notifications: the
-/// trace's packet numbers and times, read just after each GetBuffer). A stamp the driver gave starts one of its packets: on
+/// trace's packet numbers and times, sampled by a worker after packet release). A stamp the driver gave starts one of its packets: on
 /// the grid of the row's latest notification, at or before it; or, after a resume, on the grid from before the Stop, at or
 /// before the notification then (a packet completed before the Stop and handed out after Start: `late`). Any other stamp
 /// among a resume's leading packets, before the first the driver stamped after that Start, Windows gave: the shared engine's
@@ -4485,6 +4561,37 @@ fn classify_stamps(rows: &mut [StampRow], done: &[Resume], frequency: u64) -> Op
     packet
 }
 
+/// In an overrun of a shared 280-frame buffer at 128 frames/period, GetBuffer can return its final 24 frames in two
+/// pieces. The first has a discontinuity and a driver-grid stamp. The second has the same device position, but its
+/// first-frame stamp is exactly the first piece's duration later. Require both clocks, the actual buffer geometry and
+/// both flags to agree before identifying this specific WASAPI observation. Its duplicate position remains inconclusive.
+fn classify_shared_fragments(rows: &mut [StampRow], packet_hns: i64, period_frames: u32, buffer_frames: u32, frequency: u64) {
+    let hns = |frames: u32| i64::from(frames) * 10_000_000 / i64::from(protocol::SAMPLE_RATE);
+    if (packet_hns - hns(period_frames)).abs() > STAMP_SLACK_HNS {
+        return;
+    }
+    let geometry = Some((period_frames, buffer_frames));
+    for i in 1..rows.len() {
+        let (a, b) = (rows[i - 1], &mut rows[i]);
+        if a.segment != b.segment || a.late || a.windows_stamped || a.unexplained.is_some() || b.unexplained.is_none() {
+            continue;
+        }
+        let mut position = llcable_wasapi::CapturePosition::default();
+        position.resolve(a.position, a.frames, a.device_hns, a.discontinuity, geometry);
+        if position.resolve(b.position, b.frames, b.device_hns, b.discontinuity, geometry) == b.position {
+            continue;
+        }
+        let Some(first) = a.device_hns else { continue };
+        let latest = latency::qpc_to_hns(b.trace.last_notify_qpc, frequency);
+        let elapsed = latest - first as i64;
+        let phase = elapsed.rem_euclid(packet_hns);
+        if elapsed >= -STAMP_SLACK_HNS && phase.min(packet_hns - phase) <= STAMP_SLACK_HNS {
+            b.shared_fragment = true;
+            b.unexplained = None;
+        }
+    }
+}
+
 /// stamps' resumes, the first 16: the wait after the last read, the pause, whether a packet was left unread at Stop, then
 /// the first two packets after Start as the client got them (receipt and stamp, ms from just before Start), whose stamp
 /// each was, and the step between them: the client's packets apart from the driver's notifications (Astra, 2026-11-23).
@@ -4501,6 +4608,8 @@ fn print_resumes(rows: &[StampRow], done: &[Resume], frequency: u64) {
             let stamp = x.device_hns.map_or("none".to_string(), |d| format!("{:+.3}", from(d as i64)));
             let whose = if x.windows_stamped {
                 format!("Windows', the driver's latest {:+.3}", from(hns(x.trace.last_notify_qpc)))
+            } else if x.shared_fragment {
+                "shared-buffer continuation with repeated position".to_string()
             } else if x.late {
                 "the driver's, from before Stop".to_string()
             } else if let Some(off) = x.unexplained {
@@ -4518,11 +4627,16 @@ fn print_resumes(rows: &[StampRow], done: &[Resume], frequency: u64) {
             _ => String::new(),
         };
         println!(
-            "  resume {:>2}: waited {:.2}, paused {}, {}; first {}; second {}{step}",
+            "  resume {:>2}: waited {:.2}, paused {:.2} ({} requested), {}; first {}; second {}{step}",
             k + 1,
             r.wait_hns as f64 / 10_000.0,
+            hns(r.start_qpc.saturating_sub(r.stop_qpc)) as f64 / 10_000.0,
             r.pause_ms,
-            if r.pending { "pending" } else { "none pending" },
+            match r.pending {
+                Some(true) => "pending",
+                Some(false) => "none pending",
+                None => "pending unknown (no final device time)",
+            },
             first.first().map_or("none".to_string(), |x| packet(x)),
             first.get(1).map_or("none".to_string(), |x| packet(x)),
         );
@@ -4540,7 +4654,7 @@ fn print_stamps(rows: &[StampRow], frequency: u64) {
         v.sort_unstable();
         match (v.first(), v.get(v.len() / 2), v.last()) {
             (Some(&lo), Some(&mid), Some(&hi)) => println!("  {name:<58} {:>8.3} {:>8.3} {:>8.3}", ms(lo), ms(mid), ms(hi)),
-            _ => println!("  {name:<58} (no packets with a device time)"),
+            _ => println!("  {name:<58} n/a"),
         }
     };
     let stamped: Vec<(&StampRow, i64)> = rows.iter().filter_map(|r| r.device_hns.map(|d| (r, d as i64))).collect();
@@ -4557,27 +4671,34 @@ fn print_stamps(rows: &[StampRow], frequency: u64) {
         per(|t| t.position_queries),
         per(|t| t.current_packet_queries),
     );
-    println!("  {:<58} {:>8} {:>8} {:>8}", "ms (the client's device time minus ...)", "min", "median", "max");
+    println!("  {:<58} {:>8} {:>8} {:>8}", "ms (device time minus a worker observation after release)", "min", "median", "max");
     spread(
         "the latest query's QPCPacketStart (the driver's packet start)",
-        stamped.iter().map(|(r, d)| d - hns(r.trace.last_query_packet_qpc)).collect(),
+        stamped.iter().filter(|(r, _)| r.trace.last_query_packet_qpc != 0).map(|(r, d)| d - hns(r.trace.last_query_packet_qpc)).collect(),
     );
     spread("the latest notify's QPCCompletion", stamped.iter().map(|(r, d)| d - hns(r.trace.last_notify_qpc)).collect());
-    spread("the latest query's own clock reading", stamped.iter().map(|(r, d)| d - hns(r.trace.last_query_qpc)).collect());
+    spread(
+        "the latest query's own clock reading",
+        stamped.iter().filter(|(r, _)| r.trace.last_query_qpc != 0).map(|(r, d)| d - hns(r.trace.last_query_qpc)).collect(),
+    );
     spread("(the client's receipt minus its device time)", stamped.iter().map(|(r, d)| hns(r.host_qpc) - d).collect());
-    let same = rows.iter().filter(|r| r.trace.last_query_packet == r.trace.last_notify_packet).count();
-    println!("  the latest query named the latest notified packet at {same} of {} packets", rows.len());
+    let queried = rows.iter().filter(|r| r.trace.last_query_qpc != 0);
+    let same = queried.clone().filter(|r| r.trace.last_query_packet == r.trace.last_notify_packet).count();
+    println!("  the latest query named the latest notified packet at {same} of {} packets with a driver query", queried.count());
     println!(
         "  the last rows: device ms, query packet / its start ms, notify packet / its QPC ms, receipt ms (all from the first device time)"
     );
     let base = stamped.first().map_or(0, |&(_, d)| d);
     for r in rows.iter().rev().take(8).rev() {
         let at = |qpc: u64| ms(hns(qpc) - base);
+        let query = if r.trace.last_query_packet_qpc == 0 {
+            format!("{:>7} / {:>10}", "n/a", "n/a")
+        } else {
+            format!("{:>7} / {:>10.3}", r.trace.last_query_packet, at(r.trace.last_query_packet_qpc))
+        };
         println!(
-            "    {:>10} {:>7} / {:>10.3} {:>7} / {:>10.3} {:>10.3}",
+            "    {:>10} {query} {:>7} / {:>10.3} {:>10.3}",
             r.device_hns.map_or("error".to_string(), |d| format!("{:.3}", ms(d as i64 - base))),
-            r.trace.last_query_packet,
-            at(r.trace.last_query_packet_qpc),
             r.trace.last_notify_packet,
             at(r.trace.last_notify_qpc),
             at(r.host_qpc),
@@ -4884,14 +5005,18 @@ mod tests {
     fn row(position: u64, device_ms: f64, segment: u32) -> StampRow {
         StampRow {
             host_qpc: 0,
+            stats_qpc: 0,
+            stats_ticks: 0,
             device_hns: Some((device_ms * 10_000.0).round() as u64),
             position,
             frames: 480,
             segment,
             windows_stamped: false,
+            shared_fragment: false,
             late: false,
             unexplained: None,
             discontinuity: false,
+            silent: false,
             trace: CaptureTrace::default(),
         }
     }
@@ -4905,7 +5030,90 @@ mod tests {
     }
 
     fn resume(stop_notify_ms: f64) -> Resume {
-        Resume { wait_hns: 0, pause_ms: 0, pending: true, stop_notify_hns: (stop_notify_ms * 10_000.0).round() as i64, start_qpc: 0 }
+        Resume {
+            wait_hns: 0,
+            pause_ms: 0,
+            pending: Some(true),
+            stop_notify_hns: (stop_notify_ms * 10_000.0).round() as i64,
+            stop_qpc: 0,
+            start_qpc: 0,
+        }
+    }
+
+    #[test]
+    fn a_later_partial_packet_of_a_read_notification_is_not_pending() {
+        let base = 100_000;
+        let hns = |frames: i64| frames * 10_000_000 / i64::from(protocol::SAMPLE_RATE);
+        let subpacket = (base + hns(16)) as u64;
+        assert!(!unread_after(base, subpacket, 8));
+        assert!(!unread_after(base + hns(23), subpacket, 8));
+        assert!(unread_after(base + hns(128), subpacket, 8));
+        assert!(unread_after(base + hns(128), base as u64, 128));
+    }
+
+    #[test]
+    fn shared_split_buffer_tails_explain_the_stamp_but_cannot_prove_capture_continuity() {
+        let ms = |frames: u32| f64::from(frames) / 48.0;
+        let sample = |first: u32| {
+            let mut rows = [
+                traced(0, 128, 0.0, 0, (0, 0.0)),
+                traced(128, 128, ms(128), 0, (8, ms(1024))),
+                traced(256, first, ms(256), 0, (10, ms(1280))),
+                traced(256, 24 - first, ms(256 + first), 0, (11, ms(1408))),
+                traced(1152, 128, ms(1152), 0, (13, ms(1664))),
+            ];
+            rows[2].discontinuity = true;
+            rows[4].discontinuity = true;
+            rows
+        };
+        let judge = |mut rows: [StampRow; 5], buffer: Option<u32>| {
+            let grid = classify_stamps(&mut rows, &[], 10_000_000).unwrap();
+            if let Some(frames) = buffer {
+                classify_shared_fragments(&mut rows, grid, 128, frames, 10_000_000);
+            }
+            let c = check_steps(&rows);
+            let verdict = stamps_verdict(&c, rows.len(), 0, 0, true).0;
+            (c, verdict)
+        };
+        for first in [8, 16] {
+            let (c, verdict) = judge(sample(first), Some(280));
+            assert_eq!((c.shared_fragments, c.unexplained, c.in_run_gaps, verdict), (vec![3], vec![], 1, Verdict::Inconclusive));
+            // Exclusive, different buffer geometry, missing flag, different position, or an incorrect first-frame time.
+            for buffer in [None, Some(256), Some(288)] {
+                assert_eq!(judge(sample(first), buffer).1, Verdict::Fail);
+            }
+            let mut rows = sample(first);
+            rows[2].discontinuity = false;
+            assert_eq!(judge(rows, Some(280)).1, Verdict::Fail);
+            let mut rows = sample(first);
+            rows[3].discontinuity = true;
+            assert_eq!(judge(rows, Some(280)).1, Verdict::Fail);
+            let mut rows = sample(first);
+            rows[3].position += 1;
+            assert_eq!(judge(rows, Some(280)).1, Verdict::Fail);
+            let mut rows = sample(first);
+            *rows[3].device_hns.as_mut().unwrap() += 208; // one frame at 48 kHz
+            assert_eq!(judge(rows, Some(280)).1, Verdict::Fail);
+            let mut rows = sample(first);
+            rows[3].device_hns = None;
+            assert_eq!(judge(rows, Some(280)).1, Verdict::Fail);
+            let mut rows = sample(first);
+            rows[3].segment = 1;
+            assert_eq!(judge(rows, Some(280)).1, Verdict::Fail);
+        }
+    }
+
+    #[test]
+    fn a_steady_run_with_a_position_gap_cannot_pass_or_hide_a_backwards_stamp() {
+        let mut rows = [row(0, 0.0, 0), row(480, 10.0, 0), row(1440, 30.0, 0), row(1920, 40.0, 0)];
+        rows[2].discontinuity = true;
+        let verdict = |rows: &[StampRow]| stamps_verdict(&check_steps(rows), rows.len(), 0, 0, true).0;
+        assert_eq!(verdict(&rows), Verdict::Inconclusive);
+        rows[2].device_hns = Some(0);
+        assert_eq!(verdict(&rows), Verdict::Fail);
+        // The flag can legitimately hide a positive discontinuity in the notification clock, but never a negative step.
+        rows[2].position = 960;
+        assert_eq!(verdict(&rows), Verdict::Fail);
     }
 
     /// Whose stamp, by the driver's packet grid (measured 2026-11-23). Exclusive, Astra's trace: the packet left unread at

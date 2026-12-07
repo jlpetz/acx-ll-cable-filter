@@ -272,9 +272,9 @@ Phases: 0 offline (WAV in, WAV out), 1 live noise filter, 2 echo cancellation, 3
 
 ---
 
-### 25. [gui] Move to Reactor 0.101 and assess one Simple/Advanced app
-**Priority**: High before the Windows 11 trial | **Status**: the non-GUI dependencies are updated. Both apps build on Reactor 0.100, the existing offline suite passes, and the native Windows expander test runs against the legacy app.
+### 25. [gui] Move to Reactor 0.101 and simplify the first mixer route
+**Priority**: High before the Windows 11 trial | **Status**: the non-GUI dependencies are updated. The shared-capture timestamp investigation found a stalled test reader and fixed split-packet loss accounting in both apps. Both GUIs currently use Reactor 0.100.
 
-**Next**: port both GUIs to 0.101, preserve the interactions covered by the old harness, and verify minimised audio and meters. Keep legacy available while bringing Simple mode to the mixer's running session. Resume the physical Windows 11 tester ZIP and Inno trial in the order in the detail.
+**Next**: port both GUIs to 0.101, preserve the interactions covered by the old harness, and verify minimised audio and meters. Keep legacy available. Try the single-mic workflow in the mixer before deciding whether a separate Simple mode is needed. The physical Windows 11 tester ZIP and Inno trial follow in the order in the detail.
 
 **Detail**: `doc/todo/25-reactor-upgrade.md`

@@ -1,4 +1,4 @@
-# Reactor 0.101 and a single Simple/Advanced app
+# Reactor 0.101 and a simpler first route in the mixer
 
 The owner chose to update the other dependencies first, with both GUIs and their existing tests still on Reactor 0.100. The tester ZIP from `38dfa03` is the comparison build for the physical Windows 11 trial.
 
@@ -17,16 +17,20 @@ The Reactor maintainer confirmed that the old in-memory view recorder has no suc
 
 The 21 old-harness tests cover seven offline production GUI interactions, four opt-in device scenarios and ten prototype interactions. Use ordinary Rust tests for routing, alarm severity, geometry and cancelled gestures. Exercise preset save/load, expanding sections and route edits through real controls. Retain independent audio and driver assertions for live edits, delay alignment, Windows effects and worker failure. Run actual pointer capture and hit testing on an interactive desktop.
 
-## Simple and Advanced
+The legacy preset regression now also runs through real controls. `tools/test_gui_preset.ps1 -TargetProcessId <PID>` saved a Static gate preset, switched the gate Off, loaded the preset and observed Static again. It removed its test preset and restored Off. Both that test and `tools/test_gui_expanders.ps1` passed on the stopped 0.100 window with a disposable profile on a private desktop. These are two comparisons to run on the 0.101 window.
 
-Use the existing mixer's `llcable_audio::Session` and routing graph for both views. Simple exposes one mic, optional echo reference, ordered effects and one destination. Advanced exposes the other sources, sends and mixes. A view change selects controls and leaves all running routes intact. Verify that two recordings continue across the switch and that opening cable diagnostics starts no feed.
+## Mixer or separate Simple mode
+
+The owner is undecided on v3. The framework upgrade can be tested with today's two apps. Our proposal for the first usability trial is the existing mixer with one short path from a microphone to a destination. A user who just wants a cable can open its diagnostics with no feed running. A mic user can add an echo reference or an effect to that first route, then add sources and destinations as needed. Try that workflow before introducing a mode switch.
+
+If the trial calls for separate Simple and Advanced views, both can use the mixer's `llcable_audio::Session` and routing graph. A view change selects controls and leaves all running routes intact. Verify that recordings on two destinations continue across a switch.
 
 The legacy window owns an `nf_engine::Engine`. Its processing presets keep the selected devices, while the mixer saves a whole routing graph. Legacy also has adaptive gate and timing controls, optional ONNX model selection and an acoustic latency sweep. The mixer gate currently exposes a threshold and its sweep measures a cable. Carry these behaviours forward explicitly and test importing existing settings without overwriting originals. Retain the legacy GUI and CLI entry points through that comparison.
 
 ## Follow-up order
 
 1. Update the audio, Windows and plugin-host dependencies and run the existing Reactor 0.100 suite and virtual-device checks. Keep this as a separate regression baseline.
-2. Port the two existing GUIs to Reactor 0.101 and run their interaction and minimised-window checks. Reuse the mixer's running session for Simple/Advanced once legacy presets, controls and timing measurements have equivalents. Produce a new GitHub tester ZIP.
+2. Port the existing GUIs to Reactor 0.101, run the interaction and minimised-window checks, and produce a new GitHub tester ZIP. Keep legacy available for the workflow comparison above.
 3. Try the ZIP on a clean physical Windows 11 host. Begin with bare cable playback, then standard-user diagnostics and broker consent, a dry and processed mic split, real speaker echo and latency, and at least 30 minutes across independent device clocks (TODO 10, 13, 18, 19 and 24).
 4. After the first clean ZIP install, trial a thin Inno wrapper on a disposable VM for fresh install, upgrade with presets, restart handling and uninstall. The longer hardware checks can continue alongside it. Formal HLK remains in TODO 23. [Tester guide](../tester-build.md)
 
@@ -38,4 +42,22 @@ Updated `realfft` 3.5.0 → 3.5.1, `log` 0.4.34 → 0.4.35, `serde_json` 1.0.154
 
 The 0.100 regression baseline passed strict workspace Clippy, 1,255 default Rust tests, 31 GUI example tests, 127 Python tests and both offline PowerShell checks. Four released CLAPs loaded in the rebuilt restricted worker, including its exit and dry fallback checks. Installed cables A and B passed live checks for 24-in-32 negotiation in both open orders, bit-exact capture, digital silence and returning markers, adding and removing a mixer route while another ran, and detecting Windows effects in both capture categories.
 
-With cable A at 128 frames, three shared and three exclusive `stamps` runs per version checked all eight restarts each. A shorter shared run (`--packets 40 --resumes 4`) intermittently reported a first-run timestamp 8 or 16 frames off the driver's packet grid after a capture discontinuity. Both release tools passed 16/16 in a rotating comparison. The debug binaries reproduced the same 16-frame offset on both sides of the upgrade, including a fresh build of `c4afbb3`. Its cause is open. The probe reads engineering statistics synchronously while holding the captured packet. To distinguish a partial WASAPI packet from a driver timestamp error, capture the frame positions and lengths surrounding the first-run discontinuity. Keep the original failure criteria.
+With cable A at 128 frames, three shared and three exclusive `stamps` runs per dependency version checked all eight restarts each. A shorter shared run (`--packets 40 --resumes 4`) intermittently reported a first-run timestamp 8 or 16 frames off the driver's packet grid after a capture discontinuity. Both release tools passed 16/16 in a rotating comparison. Debug reproduced the 16-frame offset on both sides of the upgrade, including a fresh build of `c4afbb3`.
+
+### Timestamp investigation on the dev box, 2026-12-07
+
+The original probe held the WASAPI packet through a synchronous read of the driver's statistics. A recorded read took 22.41 ms. The entire shared buffer held 280 frames (5.83 ms) at 48 kHz. Of 35 debug runs at 128 frames, 26 had position gaps during the uninterrupted first recording. The old test passed 34 of the 35. Microsoft documents that holding a packet longer than one processing period can lose captured audio. [IAudioCaptureClient::GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
+
+In the failing run these three successive buffers show where the 16-frame offset came from. Times are relative to the first recorded device timestamp.
+
+| WASAPI first-frame position | Frames received | Device time (ms) | Discontinuity flag |
+| ---: | ---: | ---: | --- |
+| 26,112 | 16 | 45.3334 | Set |
+| 26,112 | 8 | 45.6667 | Clear |
+| 26,240 | 128 | 48.0000 | Clear |
+
+The first and third stamps land on the driver's 128-frame grid. The middle stamp is exactly 16 samples later than the first, and WASAPI repeats the first buffer's position. The two pieces fill the 24-frame tail of the 280-frame buffer. There are **104 missing frames** before the next full packet. The old mixer counted 120. On the same input the legacy mic and echo-reference paths could insert 16 extra zeros. This trace confirms the 16+8 order. The inverse 8+16 order produces the earlier 8-frame signature and has an offline regression test.
+
+Both capture implementations now recognise this continuation only when the shared buffer geometry, flags, repeated position and adjacent valid timestamps agree. They deliver all the samples Windows supplied and retain the actual gap. `stamps --verbose` preserves raw positions for inspection. The probe releases audio before sampling statistics on a worker. It retains the original tolerance for driver timestamps. A proven fragment or a position gap within a continuous run gives `INCONCLUSIVE`. Unexplained off-grid stamps, missing timestamps and incorrect driver steps still fail.
+
+With the fix, all 36 short shared trials passed (18 debug and 18 release), with 144/144 restarts compared and zero first-run position gaps. The worker's longest statistics read was 32.20 ms. Seven configurations passed in both builds, comparing another 112/112 restarts across exclusive 128/480 frames, shared RAW 160/default, shared communications, `Out-5ms` and shared DEFAULT 128. An independent 128-frame ring feed delivered 144,000/144,000 stereo frames bit-exactly with zero gaps, repeats or underruns. The four installed-device mixer tests and the two-app PCM capture test passed. The workspace had 1,262 passing tests and strict Clippy was clean. All audio checks used the dev box's virtual devices.

@@ -115,7 +115,7 @@ fn record(endpoint: &Endpoint, order: &str, stop: &AtomicBool) -> Result<Recordi
         }
     }
     capture.stop();
-    if let Some(h) = helper {
+    if let Some(mut h) = helper {
         h.stop()
     }
     if clipped {
