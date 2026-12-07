@@ -1,3 +1,4 @@
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,7 @@ impl Input {
     pub fn event(&self) -> HANDLE {
         match self {
             Self::Wasapi(c) => c.event(),
-            Self::Tap { stream, .. } => stream.event(),
+            Self::Tap { stream, .. } => HANDLE(stream.event().as_raw_handle()),
         }
     }
 

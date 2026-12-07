@@ -40,11 +40,8 @@
 //! start.
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-#[path = "nf-vmic-test/communications.rs"]
 mod communications;
-#[path = "nf-vmic-test/formats.rs"]
 mod formats;
-#[path = "nf-vmic-test/stamp_trace.rs"]
 mod stamp_trace;
 
 use std::collections::BTreeSet;

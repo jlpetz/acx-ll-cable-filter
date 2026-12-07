@@ -30,7 +30,14 @@ jobs:
       # The downloadable build uses native speech stages. nf-ort is the optional ONNX evaluation backend.
       - run: cargo test --locked --workspace --exclude nf-ort
       - run: cargo test --locked -p nf-gui --examples
-      - run: cargo build --locked --manifest-path examples/independent-client/Cargo.toml --target-dir target
+      - name: Check the standalone cable client's dependencies and build it
+        run: |
+          $client = 'examples/independent-client/Cargo.toml'
+          $tree = cargo tree --locked --color never --manifest-path $client --edges normal,build --prefix none --format '{p}'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $unexpected = $tree -match '^(?:wasapi |llcable-wasapi |windows(?:-core)? v0\.62\.)'
+          if ($unexpected) { throw "The standalone cable client pulled in audio or legacy bindings: $unexpected" }
+          cargo build --locked --manifest-path $client --target-dir target
       - run: 'python -m pip install --only-binary=:all: numpy soundfile soxr'
       - run: python -m unittest discover -s tools -p "test_*.py"
       - run: ./tools/test_cable_defaults.ps1
@@ -47,7 +54,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - name: Build the apps and helpers
-        run: cargo build --locked --release --bins -p nf-app -p llcable-mixer -p llcable-control -p llcable-sdk -p nf-fx -p nf-vmic
+        run: cargo build --locked --release --bins -p nf-app -p llcable-mixer -p llcable-control -p llcable-sdk -p nf-fx -p nf-vmic -p nf-vmic-test
       - name: Build the standalone CLAP effects for baseline x64 hosts
         env:
           CARGO_ENCODED_RUSTFLAGS: -Ctarget-cpu=x86-64

@@ -5,7 +5,7 @@ use crate::tap::Mapping;
 
 pub(crate) struct BrokerTap {
     pub(crate) mapping: Mapping,
-    pub(crate) wake: Owned<HANDLE>,
+    pub(crate) wake: OwnedHandle,
     session: Arc<Session>,
     id: CableId,
     token: Arc<()>,
@@ -43,7 +43,7 @@ pub(super) fn open_tap_with(session: Arc<Session>, id: CableId) -> io::Result<Br
         }
         let handle = session.exchange(Some((TAP_EVENT, id)))?;
         // SAFETY: the authenticated helper transferred its tap event with SYNCHRONIZE access only.
-        Ok((mapping, unsafe { Owned::new(HANDLE(handle as usize as _)) }))
+        Ok((mapping, unsafe { OwnedHandle::from_raw_handle(handle as usize as _) }))
     })()
     .inspect_err(|_| {
         let _ = session.exchange(Some((TAP_STOP, id)));

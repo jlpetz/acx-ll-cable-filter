@@ -223,7 +223,7 @@ pub(super) fn serve(pid: u32, nonce: &str) -> io::Result<()> {
             TAP_EVENT => taps
                 .get(&id)
                 .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32))
-                .and_then(|tap| duplicate(&parent, tap.wake(), SYNCHRONIZE.0)),
+                .and_then(|tap| duplicate(&parent, raw(&tap.wake()), SYNCHRONIZE.0)),
             TAP_STOP => {
                 taps.remove(&id);
                 Ok(0)

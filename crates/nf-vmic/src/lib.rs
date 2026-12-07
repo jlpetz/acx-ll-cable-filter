@@ -37,7 +37,7 @@
 //!   audio sessions), and which microphone suits each (`noise-filter mic sessions`).
 //! - [`win_error`]: a failed Windows call, named for the user.
 //!
-//! The tool `nf-vmic-test` (src/bin) feeds, verifies, prints the statistics, kills feeders, opens an endpoint in a chosen format
+//! The separate `nf-vmic-test` crate feeds, verifies, prints the statistics, kills feeders, opens an endpoint in a chosen format
 //! (the format-refusal tests) and measures the ring's latency. The tool `acx-ll-cable` (src/bin) is the cables' setup, over
 //! [`setup`] and [`variant`]. Nothing in the tests opens the driver or an audio device, or changes a device node: they run the
 //! writer against the model reader over real `VirtualAlloc` memory (4 KB pages), the setup's plans as pure functions, and its

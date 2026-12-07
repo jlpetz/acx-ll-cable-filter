@@ -207,7 +207,7 @@ mod tests {
         assert!(tap.mapping.attached());
         assert_eq!(session.exchange(Some((TAP_START, id))).unwrap_err().raw_os_error(), Some(ERROR_BUSY.0 as i32));
         // SAFETY: ask Windows to enforce granted rights on the test's live, wait-only event handle.
-        let forbidden = unsafe { windows::Win32::System::Threading::SetEvent(*tap.wake) };
+        let forbidden = unsafe { windows::Win32::System::Threading::SetEvent(raw(&tap.wake)) };
         assert_eq!(forbidden.map_err(io_error).unwrap_err().raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
         // Closing the parent pipe with the tap still open must revoke even the already-mapped view.
         drop(session.pipe.lock().unwrap().take());

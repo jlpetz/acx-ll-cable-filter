@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 BINS = ("llcable-mixer", "llcable-broker", "llcable-status", "noise-filter", "noise-filter-cli", "nf-fx-host", "acx-ll-cable", "nf-vmic-test")
-PACKAGES = ("nf-app", "llcable-mixer", "llcable-control", "llcable-sdk", "nf-fx", "nf-vmic", "llcable-clap")
+PACKAGES = ("nf-app", "llcable-mixer", "llcable-control", "llcable-sdk", "nf-fx", "nf-vmic", "nf-vmic-test", "llcable-clap")
 EFFECTS = {"gain": "Gain", "llcable_eq": "LLCable EQ", "voice_colour": "Voice Colour", "scream": "Scream"}
 SETUP_SCRIPTS = ("common", "PackageIdentity", "Cable", "Install-Driver", "Uninstall-Driver", "Update-DefaultAudio", "Set-DefaultAudio",
                  "Get-DriverStatus", "Get-EndpointFormat", "Update-CableAppearance")

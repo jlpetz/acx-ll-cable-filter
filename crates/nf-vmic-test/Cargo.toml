@@ -1,0 +1,22 @@
+[package]
+name = "nf-vmic-test"
+description = "Engineering probes for LLCable streaming, timing and driver behavior"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nf-vmic.workspace = true
+llcable-wasapi.workspace = true
+wasapi.workspace = true
+wasapi-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }

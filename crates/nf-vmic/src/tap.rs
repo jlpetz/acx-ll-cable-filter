@@ -3,6 +3,7 @@
 
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
@@ -110,7 +111,7 @@ impl Drop for Mapping {
 pub(crate) struct TapAttachment {
     device: Device,
     mapping: Option<Mapping>,
-    wake: Owned<HANDLE>,
+    wake: OwnedHandle,
     completion: Option<Owned<HANDLE>>,
     overlapped: NonNull<OVERLAPPED>,
 }
@@ -121,11 +122,16 @@ impl TapAttachment {
         // SAFETY: private auto-reset event; the driver signals it after publishing packets or state.
         let wake = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.map_err(io_error)?;
         // SAFETY: CreateEventW returned an owned handle.
-        let wake = unsafe { Owned::new(wake) };
+        let wake = unsafe { OwnedHandle::from_raw_handle(wake.0) };
         let completion = new_event()?;
         let mut overlapped = Box::new(OVERLAPPED { hEvent: *completion, ..Default::default() });
-        let input =
-            Attach { magic: MAGIC, version: VERSION, bytes: size_of::<Attach>() as u32, reserved: 0, event_handle: wake.0 as usize as u64 };
+        let input = Attach {
+            magic: MAGIC,
+            version: VERSION,
+            bytes: size_of::<Attach>() as u32,
+            reserved: 0,
+            event_handle: wake.as_raw_handle() as usize as u64,
+        };
         // SAFETY: the kernel copies the fixed input inside the call. Output and OVERLAPPED stay allocated until completion.
         let result = unsafe {
             DeviceIoControl(
@@ -182,8 +188,8 @@ impl TapAttachment {
         self.mapping.as_ref().expect("live render tap owns its mapping")
     }
 
-    pub(crate) fn wake(&self) -> HANDLE {
-        *self.wake
+    pub(crate) fn wake(&self) -> BorrowedHandle<'_> {
+        self.wake.as_handle()
     }
 }
 
@@ -251,11 +257,20 @@ impl RenderTap {
         }
     }
 
-    /// Borrowed auto-reset event for use by a single reader, including in a multi-object wait. Notifications coalesce.
-    pub fn event(&self) -> HANDLE {
+    /// Auto-reset event for a single reader, including in a multi-object wait. Notifications coalesce.
+    /// The tap owns the event for the lifetime of the borrow.
+    ///
+    /// ```compile_fail,E0505
+    /// fn close_before_wait(tap: nf_vmic::tap::RenderTap) {
+    ///     let event = tap.event();
+    ///     drop(tap);
+    ///     std::hint::black_box(event);
+    /// }
+    /// ```
+    pub fn event(&self) -> BorrowedHandle<'_> {
         match &self.lease {
             Lease::Direct(tap) => tap.wake(),
-            Lease::Broker(tap) => *tap.wake,
+            Lease::Broker(tap) => tap.wake.as_handle(),
         }
     }
 

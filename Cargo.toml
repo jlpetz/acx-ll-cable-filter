@@ -11,6 +11,7 @@ members = [
     "crates/nf-gui",
     "crates/nf-app",
     "crates/nf-vmic",
+    "crates/nf-vmic-test",
     "crates/nf-fx",
     "crates/llcable-*",
 ]

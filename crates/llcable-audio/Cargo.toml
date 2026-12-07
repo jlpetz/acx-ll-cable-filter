@@ -17,3 +17,4 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", 
 llcable-effects.workspace = true
 nf-vmic.workspace = true
 wasapi.workspace = true
+windows = { workspace = true, features = ["Win32_System_Performance"] }

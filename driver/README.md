@@ -275,8 +275,9 @@ stereo frames (page-aligned, 1,024 to 262,144 frames) in one pending METHOD_OUT_
 plays it instead of the loopback, frame for frame. The request ends with ERROR_OPERATION_ABORTED (a cancel, the issuing thread
 or process exiting, or the handle closed) or ERROR_DEVICE_REMOVED (the device is going away: the app must then close every
 handle, since an open handle on the control device keeps the driver loaded). `src/Shared/nf_vmic.h` has the protocol, every
-ATTACH outcome and the ring's rules; `crates/nf-vmic` mirrors it, and its `nf-vmic-test` feeds, verifies, prints the
-statistics and kills feeders. The statistics IOCTL also carries each stream kind's timer lateness histogram (spike check 5).
+ATTACH outcome and the ring's rules. `crates/nf-vmic` mirrors the protocol. Build the engineering tool with
+`cargo build --release -p nf-vmic-test` to feed the cable, verify recordings, print statistics and run the feeder kill test.
+The statistics IOCTL also carries each stream kind's timer lateness histogram (spike check 5).
 The `llcable-status` panel and SDK can read the independent `NF_VMIC_IOCTL_DIAGNOSTICS` on a read-only handle. Its snapshot is cached per cable for 10 ms and contains no process ID or audio. `NF_VMIC_IOCTL_STATS` now encodes read and write access (0x0022E004). Pre-release engineering tools must be rebuilt. A session-approved `llcable-broker.exe` can feed several selected cables, retaining the driver handles in the helper. Close nf-vmic-test before reinstalling, for the same reason as above.
 
 The panel reports capture underrun frames summed across readers and missing playback packets counted once at the source.

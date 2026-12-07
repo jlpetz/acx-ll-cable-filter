@@ -588,9 +588,17 @@ dependencies = [
 name = "nf-vmic"
 version = "0.1.0"
 dependencies = [
- "llcable-wasapi",
  "serde",
  "serde_json",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "nf-vmic-test"
+version = "0.1.0"
+dependencies = [
+ "llcable-wasapi",
+ "nf-vmic",
  "wasapi",
  "windows 0.101.0",
  "windows 0.62.2",
