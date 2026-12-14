@@ -7,8 +7,17 @@ hosted Windows runners. A successful `main` run provides a downloadable tester a
 and its SHA-256 as a GitHub prerelease. The driver uses a fresh test certificate for each build. The archive includes its
 public certificate. The signing key stays on the ephemeral runner. [Tester setup and removal](../tester-build.md)
 
-The owner deferred purchasing a production certificate until closer to signing. Driver validation can proceed with a
-test-signed build. The production installer, onboarding and final distribution decision remain open.
+## Rehearse signing the cable setup helper
+
+After the coordinator authorizes `acx-ll-cable.exe` and the source's `signing` environment is configured, choose
+**Actions → Cable setup helper signing rehearsal → Run workflow** on `main`. SignBouncer can also start it through
+**Setup → Connect a release workflow and rehearse**. The operator reviews one signing round for the user-mode helper.
+The source workflow attaches and timestamps the signature, verifies the publisher and executable bytes, and retains
+the signed helper in the run's `verified-…` artifact for 30 days.
+[SignBouncer v0.2.2 source protocol](https://github.com/jlpetz/SignBouncer/blob/v0.2.2/template/source/README.md)
+
+The tagged tester workflow continues to publish the test-signed driver bundle. The production installer, driver signing
+and final distribution decision remain open.
 
 ## Packaging
 - **Target:** the original app target is Windows 11 (22000+). The bundled ACX driver uses KMDF 1.35 and its current package targets Windows 11 24H2 or newer. Use that minimum for the downloadable cable and mixer bundle.

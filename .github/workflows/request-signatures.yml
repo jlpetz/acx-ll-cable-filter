@@ -1,0 +1,105 @@
+name: Request release signatures
+
+on:
+  workflow_call:
+    secrets:
+      SIGNING_REPOSITORY:
+        required: true
+      SIGNING_APP_PRIVATE_KEY:
+        required: true
+    inputs:
+      batch:
+        type: string
+        required: true
+      artifact-id:
+        type: string
+        required: true
+    outputs:
+      signed-id:
+        value: ${{ jobs.request.outputs.signed-id }}
+      certificate-sha256:
+        value: ${{ jobs.request.outputs.certificate-sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  request:
+    runs-on: windows-latest
+    environment: signing
+    timeout-minutes: 58
+    outputs:
+      signed-id: ${{ steps.keep.outputs.artifact-id }}
+      certificate-sha256: ${{ steps.wait.outputs.certificate-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Scope the installation token to the configured repository
+        id: target
+        shell: pwsh
+        env:
+          TARGET: ${{ secrets.SIGNING_REPOSITORY }}
+        run: |
+          if ($env:TARGET -cnotmatch '\A([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+)\z') { throw 'Configure SIGNING_REPOSITORY as owner/repository in the signing environment.' }
+          $owner, $repository = $Matches[1], $Matches[2]
+          Write-Output "::add-mask::$owner"
+          Write-Output "::add-mask::$repository"
+          "owner=$owner" >> $env:GITHUB_OUTPUT
+          "repository=$repository" >> $env:GITHUB_OUTPUT
+      - name: Authorize the private signing request
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SIGNING_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SIGNING_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.repository }}
+          permission-actions: write
+          permission-contents: read
+      - name: Request signing
+        id: dispatch
+        shell: pwsh
+        env:
+          SIGNING_REPOSITORY: ${{ secrets.SIGNING_REPOSITORY }}
+          SIGNING_TOKEN: ${{ steps.app.outputs.token }}
+          BATCH: ${{ inputs.batch }}
+          INPUT_ARTIFACT: ${{ inputs.artifact-id }}
+        run: ./template/source/SigningRequest.ps1 -Mode Dispatch -Batch $env:BATCH -ArtifactId $env:INPUT_ARTIFACT
+      - name: Wait for this exact signing run ${{ steps.dispatch.outputs.run }}
+        id: wait
+        shell: pwsh
+        env:
+          SIGNING_REPOSITORY: ${{ secrets.SIGNING_REPOSITORY }}
+          SIGNING_TOKEN: ${{ steps.app.outputs.token }}
+          SIGNING_WAIT_MINUTES: ${{ vars.SIGNING_WAIT_MINUTES }}
+          BATCH: ${{ inputs.batch }}
+          PRIVATE_RUN: ${{ steps.dispatch.outputs.run }}
+        run: ./template/source/SigningRequest.ps1 -Mode Wait -Batch $env:BATCH -SigningRun $env:PRIVATE_RUN
+      - name: Retrieve the private result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          repository: ${{ secrets.SIGNING_REPOSITORY }}
+          github-token: ${{ steps.app.outputs.token }}
+          run-id: ${{ steps.dispatch.outputs.run }}
+          artifact-ids: ${{ steps.wait.outputs.artifact }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: result
+      - name: Keep the detached signatures for subsequent jobs and retries
+        id: keep
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result-${{ inputs.batch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: result/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Cancel an outstanding private request
+        if: ${{ (failure() || cancelled()) && steps.dispatch.outputs.run != '' }}
+        shell: pwsh
+        env:
+          SIGNING_REPOSITORY: ${{ secrets.SIGNING_REPOSITORY }}
+          SIGNING_TOKEN: ${{ steps.app.outputs.token }}
+          BATCH: ${{ inputs.batch }}
+          PRIVATE_RUN: ${{ steps.dispatch.outputs.run }}
+        run: ./template/source/SigningRequest.ps1 -Mode Cancel -Batch $env:BATCH -SigningRun $env:PRIVATE_RUN
