@@ -1,4 +1,4 @@
-# SignBouncer v0.2.2 source protocol. Only the cable setup helper enters this rehearsal.
+# Only the user-mode cable setup helper enters this signing rehearsal.
 name: Cable setup helper signing rehearsal
 on:
   workflow_dispatch:
@@ -26,6 +26,8 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'The commit must be on main.' }
+      - name: Test queue certificate resolution
+        run: ./tools/ci/test_signing_certificate.ps1
       - run: rustup toolchain install nightly-2026-11-15 --profile minimal
       - run: cargo test --locked -p nf-vmic
       - run: cargo build --locked --release -p nf-vmic --bin acx-ll-cable
@@ -33,13 +35,14 @@ jobs:
         run: ./target/release/acx-ll-cable.exe --help
       - name: Prepare the public signing request
         env:
+          SIGNING_CERTIFICATE_REPOSITORY: ${{ vars.SIGNING_CERTIFICATE_REPOSITORY }}
           SIGNING_CERTIFICATE_BASE64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
         run: |
           . ./template/source/SigningEnvironment.ps1
           . ./template/source/Authenticode.ps1
           $null = New-Item -Type Directory original
           Copy-Item -LiteralPath ./target/release/acx-ll-cable.exe -Destination original
-          $cer = Join-Path $env:RUNNER_TEMP 'public.cer'
+          $cer = Join-Path $PWD 'public.cer'
           Write-ReleaseCertificate $cer
           New-ReleaseSigningTemplates (Find-ReleaseSignTool) @('acx-ll-cable.exe') (Resolve-Path original).Path "$PWD/request" $cer
       - id: state
@@ -49,6 +52,8 @@ jobs:
           path: |
             original/
             request/
+            public.cer
+            public.cer.source.json
           if-no-files-found: error
           retention-days: 30
       - id: input
@@ -92,15 +97,13 @@ jobs:
           path: signatures
       - name: Attach, timestamp and verify the application
         env:
-          SIGNING_CERTIFICATE_BASE64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
           EXPECTED_LEAF: ${{ needs.sign-app.outputs.certificate-sha256 }}
           SIGNING_TIMESTAMP_URL: ${{ vars.SIGNING_TIMESTAMP_URL || 'http://ts.ssl.com' }}
         run: |
           . ./template/source/SigningEnvironment.ps1
           . ./template/source/Authenticode.ps1
           $tool = Find-ReleaseSignTool
-          $cer = Join-Path $env:RUNNER_TEMP 'public.cer'
-          Write-ReleaseCertificate $cer
+          $cer = Join-Path $PWD 'state/public.cer'
           Complete-ReleaseSigningBatch $tool @('acx-ll-cable.exe') "$PWD/state/original" "$PWD/state/request" "$PWD/signatures" "$PWD/signed" $cer $env:EXPECTED_LEAF $env:SIGNING_TIMESTAMP_URL
           Assert-SigningOnlyChange "$PWD/state/original/acx-ll-cable.exe" "$PWD/signed/acx-ll-cable.exe"
           Assert-TrustedSignature "$PWD/signed/acx-ll-cable.exe" $tool $env:EXPECTED_LEAF

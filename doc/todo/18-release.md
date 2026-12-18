@@ -12,9 +12,12 @@ public certificate. The signing key stays on the ephemeral runner. [Tester setup
 After the coordinator authorizes `acx-ll-cable.exe` and the source's `signing` environment is configured, choose
 **Actions → Cable setup helper signing rehearsal → Run workflow** on `main`. SignBouncer can also start it through
 **Setup → Connect a release workflow and rehearse**. The operator reviews one signing round for the user-mode helper.
+The repository's Actions variable `SIGNING_CERTIFICATE_REPOSITORY` points to the queue's public certificate repository.
+The build resolves its `main` revision once and saves the public certificate and revision with this helper's signing request.
+Verification uses that saved certificate and checks its fingerprint against the one approved by the private coordinator.
 The source workflow attaches and timestamps the signature, verifies the publisher and executable bytes, and retains
 the signed helper in the run's `verified-…` artifact for 30 days.
-[SignBouncer v0.2.2 source protocol](https://github.com/jlpetz/SignBouncer/blob/v0.2.2/template/source/README.md)
+[SignBouncer source protocol](https://github.com/jlpetz/SignBouncer/blob/v0.2.4/template/source/README.md)
 
 The tagged tester workflow continues to publish the test-signed driver bundle. The production installer, driver signing
 and final distribution decision remain open.
